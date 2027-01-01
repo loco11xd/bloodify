@@ -289,6 +289,9 @@ pub fn Account.list(a: Account, which: List) -> Vec<bloodify.spotify.Track> {
 // --- Reproducción ---
 
 /// Milisegundos por los que va la canción, calculados desde el último informe.
+/// Si el sonido sale de este equipo.
+pub fn Account.sounds_here(a: Account) -> bool { a.player.device is .Some(d) && !a.own_device.is_empty() && d.id == a.own_device }
+
 pub fn Account.position(a: Account) -> u64 {
     let at = a.player.progress_ms
     let ran = if a.player.playing && a.now > a.heard_at { (a.now - a.heard_at) / 1000000 } else { 0 }

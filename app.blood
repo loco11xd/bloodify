@@ -52,6 +52,8 @@ pub enum Msg {
     Band(u64, f32)
     Preset(u64)
     CloseNotice
+    /// Cambia entre la letra normal y la animada.
+    SwapLyrics
     Back
     Forward
     /// Qué se ve en la biblioteca lateral.
@@ -86,6 +88,7 @@ pub enum Msg {
 pub struct Pic {
     pub image: ui.ImageId
     pub tint: u32
+    pub hues: Option<bloodify.tones.Hues> = .None
 }
 
 /// Un sitio al que se puede volver.
@@ -157,6 +160,13 @@ pub struct App {
     pub pics: Map<str, Pic> = Map.new()
     /// Color medio de las carátulas locales.
     pub tints: Map<u64, u32> = Map.new()
+    pub hues: Map<u64, bloodify.tones.Hues> = Map.new()
+    /// La letra animada ya dibujada: triángulos, cuántos valen y sus colores.
+    pub mesh: Vec<ui.engine.TriInst> = []
+    pub mesh_len: u64 = 0
+    pub tones: bloodify.tones.Scheme = bloodify.tones.PLAIN
+    /// La letra que suena se puede escribir letra a letra.
+    pub drawable: bool = true
 }
 
 pub fn App.start(move lib: bloodify.library.Library, seed: u64) -> App {
@@ -166,6 +176,15 @@ pub fn App.start(move lib: bloodify.library.Library, seed: u64) -> App {
     a.acc.client_id = a.lib.client_id.clone()
     a.reload()
     a
+}
+
+/// La letra que suena, sincronizada.
+pub fn App.words(a: App) -> Vec<bloodify.library.Line> { if a.remote { a.acc.words.clone() } else { a.lyrics.clone() } }
+
+/// Si se ve la letra animada. Sin tiempos no hay qué animar: queda la letra normal.
+pub fn App.dances(a: App) -> bool {
+    let any = if a.remote { a.acc.player.track is .Some(_) } else { a.now is .Some(_) }
+    a.page is .Lyrics && a.lib.collage && a.drawable && any && !(a.remote && a.acc.words.len() == 0 && !a.acc.words_plain.is_empty())
 }
 
 pub fn album_key(artist: str, album: str) -> u64 { bloodify.library.artist_key("${artist}\n${album}") }
@@ -521,6 +540,10 @@ pub fn App.act(mut a: App, move msg: Msg) {
             }
         }
         .CloseNotice => a.notice = ""
+        .SwapLyrics => {
+            a.lib.collage = !a.lib.collage
+            a.todo.save = true
+        }
         .Filter(k) => a.filter = if a.filter == k { .None } else { k }
         .Creating(on) => {
             a.creating = on

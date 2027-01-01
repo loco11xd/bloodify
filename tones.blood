@@ -1,0 +1,247 @@
+/// Colores de la letra animada: un fondo calmado y un acento vivo, sacados de la carátula.
+/// Traducción de los del wallpaper «lyrics-edit» del autor.
+namespace bloodify.tones
+
+/// OKLCH: claridad de 0 a 1, viveza (0 es gris, más de 0,2 muy vivo) y tono en grados.
+@derive(Copy, Eq, Show)
+pub struct Lch { pub l: f32, pub c: f32, pub h: f32 }
+
+/// El color que llena la carátula y los dos siguientes más vivos.
+@derive(Copy, Eq, Show)
+pub struct Hues { pub pick: u32, pub second: u32, pub third: u32 }
+
+@derive(Copy, Eq, Show)
+pub struct Scheme { pub bg: u32, pub text: u32, pub accent: u32, pub read: u32 }
+
+pub const PLAIN: Scheme = Scheme { bg: 0x0E0E11, text: 0xFFFFFF, accent: 0xFF4033, read: 0xFFFFFF }
+const SIDE: u64 = 64
+
+fn cube(x: f32) -> f32 { x * x * x }
+fn clamp(x: f32) -> f32 { std.f32.clamp(x, 0.0, 1.0) }
+fn rad(h: f32) -> f32 { h * 0.017453293 }
+
+fn linear(v: u32) -> f32 {
+    let x = v.to_f32() / 255.0
+    if x <= 0.04045 { x / 12.92 } else { std.f32.pow((x + 0.055) / 1.055, 2.4) }
+}
+
+pub fn to_lch(rgb: u32) -> Lch { lch_of(linear((rgb >> 16) & 255), linear((rgb >> 8) & 255), linear(rgb & 255)) }
+
+fn lch_of(r: f32, g: f32, b: f32) -> Lch {
+    let l = std.f32.cbrt(0.41222147 * r + 0.53633254 * g + 0.05144599 * b)
+    let m = std.f32.cbrt(0.2119035 * r + 0.68069955 * g + 0.10739696 * b)
+    let s = std.f32.cbrt(0.08830246 * r + 0.28171884 * g + 0.6299787 * b)
+    let x = 1.9779985 * l - 2.4285922 * m + 0.4505937 * s
+    let y = 0.025904037 * l + 0.78277177 * m - 0.80867577 * s
+    let h = std.f32.atan2(y, x) / 0.017453293
+    Lch { l: 0.21045426 * l + 0.7936178 * m - 0.004072047 * s, c: std.f32.hypot(x, y), h: if h < 0.0 { h + 360.0 } else { h } }
+}
+
+fn channel(v: f32) -> u32 {
+    let x = if v <= 0.0031308 { 12.92 * v } else { 1.055 * std.f32.pow(v, 0.41666667) - 0.055 }
+    (clamp(x) * 255.0 + 0.5).to_u32()
+}
+
+/// Pierde viveza si la pantalla no puede mostrarla.
+pub fn from_lch(k: Lch) -> u32 {
+    let c = std.f32.max(k.c, 0.0)
+    loop {
+        let x = c * std.f32.cos(rad(k.h))
+        let y = c * std.f32.sin(rad(k.h))
+        let l = cube(k.l + 0.39633778 * x + 0.21580376 * y)
+        let m = cube(k.l - 0.105561346 * x - 0.06385417 * y)
+        let s = cube(k.l - 0.08948418 * x - 1.2914855 * y)
+        let r = 4.0767417 * l - 3.3077116 * m + 0.23096993 * s
+        let g = -1.268438 * l + 2.6097574 * m - 0.3413194 * s
+        let b = -0.0041960863 * l - 0.7034186 * m + 1.7076147 * s
+        let fits = r > -0.001 && r < 1.001 && g > -0.001 && g < 1.001 && b > -0.001 && b < 1.001
+        if fits || c <= 0.0 { return channel(r) * 65536 + channel(g) * 256 + channel(b) }
+        c = std.f32.max(c - 0.005, 0.0)
+    }
+}
+
+pub fn light_of(rgb: u32) -> f32 { linear((rgb >> 16) & 255) * 0.2126 + linear((rgb >> 8) & 255) * 0.7152 + linear(rgb & 255) * 0.0722 }
+
+pub fn contrast(a: u32, b: u32) -> f32 {
+    let x = light_of(a)
+    let y = light_of(b)
+    (std.f32.max(x, y) + 0.05) / (std.f32.min(x, y) + 0.05)
+}
+
+pub fn hue_gap(a: f32, b: f32) -> f32 {
+    let d = std.f32.abs(a - b)
+    if d > 180.0 { 360.0 - d } else { d }
+}
+
+@derive(Copy)
+struct Group { lch: Lch, share: f32, tinted: bool }
+
+/// Media en el plano de los tonos. Los píxeles más vivos pesan más, para que la sombra no lo ensucie.
+fn blend(list: Vec<Lch>) -> Lch {
+    let w: f32 = 0.0
+    let l: f32 = 0.0
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    for p in list {
+        let k = 0.01 + p.c
+        w += k
+        l += k * p.l
+        x += k * p.c * std.f32.cos(rad(p.h))
+        y += k * p.c * std.f32.sin(rad(p.h))
+    }
+    let h = std.f32.atan2(y, x) / 0.017453293
+    Lch { l: l / w, c: std.f32.hypot(x, y) / w, h: if h < 0.0 { h + 360.0 } else { h } }
+}
+
+/// Qué colores llenan una carátula RGBA cuadrada. Los vivos se agrupan por tono y el resto por
+/// claridad; a uno vivo le basta una parte justa para ganar a los grises.
+pub fn study(px: [u8], side: u64) -> Option<Hues> {
+    if side == 0 || px.len() < side * side * 4 { return .None }
+    let tinted: Vec<Lch> = []
+    let greys: Vec<Lch> = []
+    let n = std.num.min(side, SIDE)
+    for y in 0..n {
+        for x in 0..n {
+            let at = (y * side / n * side + x * side / n) * 4
+            let p = to_lch(px[at].to_u32() * 65536 + px[at + 1].to_u32() * 256 + px[at + 2].to_u32())
+            if p.l > 0.16 && p.c > 0.03 && p.c > 0.05 * (if p.l > 0.85 { 1.4 } else { 0.7 }) { tinted.push(p) } else { greys.push(p) }
+        }
+    }
+    let all = (n * n).to_f32()
+    let groups: Vec<Group> = []
+    while tinted.len() > 0 && groups.len() < 5 {
+        let bins: Vec<u64> = Vec.filled(36, 0)
+        for p in tinted { bins[(p.h / 10.0).to_u64() % 36] += 1 }
+        let top: u64 = 0
+        let most: u64 = 0
+        for i in 0..36u64 {
+            let sum = bins[(i + 34) % 36] + bins[(i + 35) % 36] + bins[i] + bins[(i + 1) % 36] + bins[(i + 2) % 36]
+            if sum > most {
+                most = sum
+                top = i
+            }
+        }
+        let center = top.to_f32() * 10.0 + 5.0
+        let mine: Vec<Lch> = [p for p in tinted if hue_gap(p.h, center) <= 30.0]
+        let rest: Vec<Lch> = [p for p in tinted if hue_gap(p.h, center) > 30.0]
+        if mine.len() == 0 { break }
+        // El mismo tono puede estar claro y oscuro: manda la claridad que más abunda.
+        let main: Vec<Lch> = []
+        for i in 2..10u64 {
+            let at = i.to_f32() / 10.0
+            let level: Vec<Lch> = [p for p in mine if std.f32.abs(p.l - at) <= 0.13]
+            if level.len() > main.len() { main = level }
+        }
+        if main.len() == 0 { main = mine.clone() }
+        let lch = blend(main)
+        let clear: Vec<u64> = [(p.c * 100000.0).to_u64() for p in main]
+        clear.sort()
+        lch.c = std.f32.max(lch.c, clear[clear.len() * 8 / 10].to_f32() / 100000.0)
+        groups.push(Group { lch, share: mine.len().to_f32() / all, tinted: true })
+        tinted = rest
+    }
+    for (from, to) in [(0.0f32, 0.35f32), (0.35, 0.75), (0.75, 1.01)] {
+        let mine: Vec<Lch> = [p for p in greys if p.l >= from && p.l < to]
+        if mine.len() > 0 { groups.push(Group { lch: blend(mine), share: mine.len().to_f32() / all, tinted: false }) }
+    }
+    if groups.len() == 0 { return .None }
+    std.sort.sort_by_key(mut groups) { g => 1000000 - (g.share * 1000000.0).to_u64() }
+    let pick: u64 = groups.len()
+    for i in 0..groups.len() {
+        let g = groups[i]
+        // La piel y la madera salen en casi todas las fotos: tienen que llenar mucho más.
+        let enough = if g.lch.h > 25.0 && g.lch.h < 90.0 && g.lch.c < 0.13 { 0.4 } else { 0.18 }
+        if pick == groups.len() && g.tinted && g.share >= enough { pick = i }
+    }
+    for i in 0..groups.len() { if pick == groups.len() && !groups[i].tinted { pick = i } }
+    if pick == groups.len() { pick = 0 }
+    let others: Vec<Group> = [groups[i] for i in 0..groups.len() if i != pick && groups[i].tinted && groups[i].share >= 0.01]
+    std.sort.sort_by_key(mut others) { g => 1000000 - (g.lch.c * 1000000.0).to_u64() }
+    let main = from_lch(groups[pick].lch)
+    .Some(Hues {
+        pick: main
+        second: if others.len() > 0 { from_lch(others[0].lch) } else { main }
+        third: if others.len() > 1 { from_lch(others[1].lch) } else { main }
+    })
+}
+
+/// El fondo es el color de la carátula, sin cansar: los suaves y los profundos casi no cambian y
+/// los chillones pasan a una versión más calmada.
+pub fn calm(rgb: u32) -> u32 {
+    let k = to_lch(rgb)
+    let (l, c, h) = (k.l, k.c, k.h)
+    if h > 40.0 && h < 85.0 && c > 0.035 && c < 0.13 && l > 0.2 && l < 0.6 { return from_lch(Lch { l: 0.24 + (l - 0.2) * 0.22, c: std.f32.min(c * 0.75, 0.045), h }) }
+    let (r, g, b) = ((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255)
+    let spread = std.num.max(r, std.num.max(g, b)) - std.num.min(r, std.num.min(g, b))
+    if l > 0.42 && spread < 150 { return from_lch(Lch { l, c: c * 0.93, h }) }
+    if l > 0.42 && c > 0.1 {
+        return from_lch(if l > 0.8 { Lch { l: l - 0.05, c: std.f32.min(c * 0.6, 0.115), h } } else { Lch { l: 0.2 + l * 0.36, c: std.f32.min(c * 0.65, 0.15), h } })
+    }
+    let deep = (if l <= 0.42 { 1.0 } else { clamp((0.5 - l) / 0.12) }) * clamp((c - 0.02) / 0.03)
+    let own = (std.f32.max(0.13 + l * 0.2, std.f32.min(0.3, l * 0.88)), std.f32.min(c * 0.65, 0.115))
+    let base = if l < 0.6 || c > 0.1 { 0.13 + std.f32.min(l, 0.6) * 0.2 } else { 0.84 + (l - 0.6) / 0.4 * 0.14 }
+    let soft = if base > 0.75 && h > 45.0 && h < 110.0 { std.f32.min(c, 0.035) } else { std.f32.min(c * 0.3, if base > 0.5 { 0.007 } else { 0.011 }) }
+    from_lch(Lch { l: base + (own.0 - base) * deep, c: soft + (own.1 - soft) * deep, h })
+}
+
+/// Aclara u oscurece lo justo para que se lea sobre `bg`.
+fn legible(k: Lch, bg: u32, least: f32) -> u32 {
+    if to_lch(bg).l > 0.42 {
+        let enough = if least > 3.5 { 3.0 } else { 2.2 }
+        if k.h > 60.0 && k.h < 115.0 && least <= 3.5 {
+            let l = std.f32.max(k.l, 0.86)
+            while l < 0.92 {
+                let c = from_lch(Lch { l, ..k })
+                if contrast(c, bg) >= 1.6 && light_of(c) > light_of(bg) { return c }
+                l += 0.02
+            }
+        }
+        for i in 0..50u64 {
+            let d = i.to_f32() * 0.02
+            for l in [k.l + d, k.l - d] {
+                let c = from_lch(Lch { l: clamp(l), ..k })
+                if l > 0.05 && l < 0.98 && contrast(c, bg) >= enough { return c }
+            }
+        }
+    }
+    let up = light_of(bg) < 0.18
+    let l = k.l
+    while contrast(from_lch(Lch { l, ..k }), bg) < least && (if up { l < 0.98 } else { l > 0.05 }) { l += if up { 0.02 } else { -0.02 } }
+    from_lch(Lch { l, ..k })
+}
+
+/// El color más vivo de la carátula que destaque sobre el fondo.
+fn vivid(hues: Hues, bg: u32) -> u32 {
+    let b = to_lch(bg)
+    let all = [to_lch(hues.pick), to_lch(hues.second), to_lch(hues.third)]
+    let best = all[0]
+    for k in all { if k.c > best.c { best = k } }
+    if best.c <= 0.05 { best = to_lch(PLAIN.accent) }
+    if b.c > 0.03 {
+        let far: f32 = 0.0
+        for k in all {
+            let d = contrast(from_lch(k), bg)
+            if k.c > 0.08 && hue_gap(k.h, b.h) > 40.0 && d > far {
+                far = d
+                best = k
+            }
+        }
+    }
+    let same = b.c > (if b.l > 0.42 { 0.05 } else { 0.02 }) && hue_gap(best.h, b.h) < 40.0
+    legible(Lch { c: std.f32.max(best.c, 0.16), ..best }, bg, if same { 6.0 } else { 3.5 })
+}
+
+pub fn scheme(hues: Hues) -> Scheme {
+    let bg = calm(hues.pick)
+    let accent = vivid(hues, bg)
+    let white = contrast(0xFFFFFF, bg)
+    let black = contrast(0x0A0A0A, bg)
+    // Los grises necesitan más contraste que los colores.
+    let least = 1.5 + 0.8 * clamp((0.04 - to_lch(bg).c) / 0.015)
+    let text: u32 = if white >= least { 0xFFFFFF } else { 0x0A0A0A }
+    let p = to_lch(accent)
+    let q = to_lch(text)
+    let other: u32 = if text == 0xFFFFFF { 0x0A0A0A } else { 0xFFFFFF }
+    if std.f32.hypot(p.l - q.l, p.c) < 0.16 && contrast(other, bg) >= (if other == 0xFFFFFF { least } else { 1.5 }) { accent = other }
+    Scheme { bg, text, accent, read: if white > black { 0xFFFFFF } else { 0x0A0A0A } }
+}

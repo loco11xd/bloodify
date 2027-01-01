@@ -10,9 +10,9 @@ Package {
     ffi: Ffi {
         symbols: ["bloodify_*"]
         windows: Link {
-            c_sources: ["native/bloodify_win.c", "native/net_win.c", "native/player_win.c", "native/window_win.c"]
+            c_sources: ["native/bloodify_win.c", "native/net_win.c", "native/player_win.c", "native/window_win.c", "native/letters_win.c", "native/media_win.c"]
             c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS"]
-            libs: ["mfplat", "mfreadwrite", "mfuuid", "ole32", "propsys", "shell32", "shlwapi", "user32", "gdi32", "uuid", "winhttp", "bcrypt", "crypt32", "ws2_32", "windowscodecs", "dwmapi", "libvcruntime"]
+            libs: ["mfplat", "mfreadwrite", "mfuuid", "ole32", "propsys", "shell32", "shlwapi", "user32", "gdi32", "uuid", "winhttp", "bcrypt", "crypt32", "ws2_32", "windowscodecs", "dwmapi", "winmm", "runtimeobject", "shcore", "libvcruntime"]
         }
     }
 }

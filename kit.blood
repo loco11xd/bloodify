@@ -30,6 +30,7 @@ pub const SEARCH: str = "\u{E721}"
 pub const PERSON: str = "\u{E77B}"
 pub const DEVICES: str = "\u{E7F5}"
 pub const LIST: str = "\u{E8FD}"
+pub const SWAP: str = "\u{E8AB}"
 
 pub fn white() -> ui.Color { ui.Color.from_rgb(0xFAF9FF, 1.0) }
 pub fn muted() -> ui.Color { ui.Color.from_rgb(0xB9B7CB, 1.0) }
@@ -62,8 +63,13 @@ pub fn one_line(mut v: ui.View<bloodify.app.Msg>, key: str, s: str, size: f32, f
 }
 
 pub fn icon(mut v: ui.View<bloodify.app.Msg>, key: str, glyph: str, label: str, size: f32, color: ui.Color, move msg: bloodify.app.Msg) {
+    icon_on(mut v, key, glyph, label, size, color, white(), move msg)
+}
+
+/// Como `icon`, con el color que toma bajo el ratón.
+pub fn icon_on(mut v: ui.View<bloodify.app.Msg>, key: str, glyph: str, label: str, size: f32, color: ui.Color, hover: ui.Color, move msg: bloodify.app.Msg) {
     let st = v.style(ui.Style {
-        font: ui.Font.aligned(size, ICONS, .Center), color: .Some(color), hover_color: .Some(white()), corners: .Circle
+        font: ui.Font.aligned(size, ICONS, .Center), color: .Some(color), hover_color: .Some(hover), corners: .Circle
         bg: .Some(ui.Color.clear()), hover_bg: .Some(tone(0.09)), pad: ui.Insets.xy(0.0, 9.0 - size * 0.18)
     })
     let side = size + 18.0

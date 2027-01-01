@@ -1,0 +1,92 @@
+namespace bloodify.collage
+
+/// Una fuente inventada: cada letra mide 0,6 de ancho y 0,7 de alto.
+layer Inks.Fixed: Inks {
+    fn ink(_font: u32, text: str) -> Ink {
+        let n = text.len().to_f32()
+        Ink { width: n * 0.6, left: 0.02, right: n * 0.6 - 0.02, up: 0.7, down: 0.0, missing: 0 }
+    }
+}
+
+fn line(ms: u64, text: str) -> bloodify.library.Line { bloodify.library.Line { at_ms: ms, text: text.clone() } }
+
+fn song() -> Vec<bloodify.library.Line> {
+    let out: Vec<bloodify.library.Line> = []
+    let said = ["cada farol dibuja una sombra", "nadie pregunta por el reloj", "vuelve la lluvia", "interminable madrugada azul"]
+    for i in 0..24u64 { out.push(line(1000 + i * 2500, said[i % 4])) }
+    out
+}
+
+fn overlap(a: Box, b: Box) -> bool { std.f32.min(a.x1, b.x1) - std.f32.max(a.x0, b.x0) > 0.01 && std.f32.min(a.y1, b.y1) - std.f32.max(a.y0, b.y0) > 0.01 }
+
+test "las palabras largas tardan más y el verso cabe en su tiempo" {
+    assert weigh("interminable") > weigh("casa") && weigh("casa") > weigh("a")
+    assert weigh("canción") == weigh("cancion")
+    let p = prepare([line(1000, "una sombra interminable"), line(4000, "fin de la prueba")])
+    assert p[0].starts[0] == 1.0
+    assert p[0].starts[1] < p[0].starts[2] && p[0].starts[2] < 4.0
+    assert p[1].part == 0
+}
+
+test "un silencio largo limpia la pantalla y abre otro tramo" {
+    let p = prepare([line(1000, "primera frase"), line(3000, ""), line(20000, "segunda frase")])
+    assert p[0].clear < 6.0 && p[1].words.len() == 0
+    assert p[2].part == 1
+}
+
+test "separa el japonés en grupos pegados y avisa de lo que no se puede dibujar" {
+    let w = split("夜空の星 hola")
+    assert w.len() == 3 && w[0].text == "夜空" && w[1].glue && !w[2].glue && w[2].text == "hola"
+    assert can_draw([line(0, "señal")]) && !can_draw([line(0, "مرحبا")])
+}
+
+test "lo escrito no se pisa, no sube y cada palabra queda dentro de su verso" {
+    provide { Inks.Fixed } {
+        for seed in 1..9u64 {
+            let s = start(song(), seed * 7919)
+            let boxes: Vec<Box> = []
+            for f in 0..1800u64 {
+                let _ = s.step(f.to_f64() / 30.0, true, 100.0 + f.to_f64() / 30.0, 900.0, 560.0)
+                if s.trail.len() > boxes.len() { boxes = s.trail.clone() }
+                assert std.f32.is_finite(s.cam.x) && s.cam.z >= 0.44 && s.cam.z <= 1.01
+                assert std.f32.cos(s.verses[s.verses.len() - 1].a * 0.017453293) > -0.5
+            }
+            assert boxes.len() >= 24
+            for i in 0..boxes.len() { for j in 0..i { assert !overlap(boxes[i], boxes[j]) } }
+            for v in s.verses { for w in v.words {
+                assert w.cx - w.rx > v.box.x0 - 0.1 && w.cx + w.rx < v.box.x1 + 0.1
+                assert w.cy - w.ry > v.box.y0 - 0.1 && w.cy + w.ry < v.box.y1 + 0.1
+            } }
+        }
+    }
+}
+
+test "una corrección pequeña no retrocede y un salto sí" {
+    provide { Inks.Fixed } {
+        let s = start(song(), 5)
+        let _ = s.step(10.0, true, 1.0, 900.0, 560.0)
+        let _ = s.step(10.1, true, 1.1, 900.0, 560.0)
+        let before = s.run
+        let _ = s.step(9.6, true, 1.2, 900.0, 560.0)
+        assert s.run > before
+        let _ = s.step(40.0, true, 1.3, 900.0, 560.0)
+        assert std.f64.abs(s.run - 40.08) < 0.001
+        assert s.verses.len() == 3 && s.verses[0].still && !s.verses[2].still
+    }
+}
+
+test "antes de empezar y sin letra espera en la nota, y en pausa se queda quieta" {
+    provide { Inks.Fixed } {
+        let s = start(song(), 5)
+        let _ = s.step(0.2, true, 1.0, 900.0, 560.0)
+        assert s.shown is .Quiet && s.verses[0].note
+        let _ = s.step(1.5, true, 2.3, 900.0, 560.0)
+        assert s.shown == .Line(0) && !s.verses[0].note
+        let busy = true
+        for f in 0..200u64 { busy = s.step(1.5, false, 2.4 + f.to_f64() / 30.0, 900.0, 560.0) }
+        assert !busy
+        let empty = start([], 1)
+        let _ = empty.step(5.0, true, 1.0, 900.0, 560.0)
+        assert empty.shown is .Quiet && empty.verses.len() == 1
+    }
+}

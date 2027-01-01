@@ -21,6 +21,7 @@ pub extern service Native {
     fn nap_wait(ms: u32) -> i32 = "bloodify_nap_wait"
     fn nap_place() = "bloodify_nap_place"
     fn nap_end() = "bloodify_nap_end"
+    fn fine_clock(on: i32) = "bloodify_fine_clock"
     fn hour() -> u32 = "bloodify_hour"
     fn player_start(dir: [u8], volume: u32) -> i32 = "bloodify_player_start"
     fn player_key(dir: [u8]) -> i32 = "bloodify_player_key"

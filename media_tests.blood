@@ -1,0 +1,30 @@
+namespace bloodify.media
+
+test "la posición se repite al pausar, al saltar y cada cinco segundos" {
+    let t = Told { key: "a", playing: true, at_ms: 10000, when: 1000000000 }
+    assert !t.due(true, 12000, 3000000000)
+    assert t.due(false, 12000, 3000000000)
+    assert t.due(true, 60000, 3000000000)
+    assert t.due(true, 0, 3000000000)
+    assert t.due(true, 15000, 6000000000)
+    let quiet = Told { key: "a", playing: false, at_ms: 10000, when: 1000000000 }
+    assert !quiet.due(false, 10000, 90000000000)
+}
+
+test "los botones de Windows no invierten lo que ya está hecho" {
+    assert press(0, true) is .None && press(0, false) is .Some(.PlayPause)
+    assert press(1, false) is .None && press(1, true) is .Some(.PlayPause)
+    assert press(6, true) is .Some(.Next) && press(7, true) is .Some(.Previous) && press(3, true) is .None
+}
+
+test "solo se anuncia lo que suena en este equipo" {
+    let a = bloodify.app.App { lib: bloodify.library.Library {} }
+    assert key_of(a) == ""
+    a.remote = true
+    a.acc.player.track = .Some(bloodify.spotify.Track { uri: "spotify:track:x", title: "X" })
+    a.acc.player.device = .Some(bloodify.spotify.Device { id: "movil", name: "Móvil" })
+    a.acc.own_device = "aqui"
+    assert key_of(a) == ""
+    a.acc.player.device = .Some(bloodify.spotify.Device { id: "aqui", name: "BLOODIFY" })
+    assert key_of(a) == "spotify:track:x"
+}

@@ -32,6 +32,14 @@ Cada versión de Soloist caduca a los 90 días. BLOODIFY avisa cuando hay que ca
 
 La API oficial no permite ver las canciones de las playlists creadas por Spotify, ni descargar, ni ecualizar su sonido.
 
+## Letra animada
+
+En la pantalla de la letra, el botón ⇄ cambia entre la letra normal y la animada: cada verso se escribe palabra a palabra, con los colores de la carátula, y una cámara lo sigue. Hace falta una letra sincronizada; si no la hay, o si usa una escritura que no se puede dibujar suelta, como el árabe, se ve la normal. Mientras se mueve usa entre un 5 y un 9 % de un núcleo; en pausa o minimizada, nada.
+
+## Controles de Windows
+
+Lo que suena en este equipo, de Spotify o local, aparece en el panel de volumen de Windows con su carátula. Las teclas multimedia funcionan, también con BLOODIFY minimizada, y otros programas pueden saber qué suena. Lo que suena en otro dispositivo de tu cuenta no se anuncia.
+
 ## Mientras juegas
 
 Al minimizarla, o tras 15 segundos detrás de un juego a pantalla completa, BLOODIFY cierra toda su parte gráfica y deja un botón ligero en la barra de tareas. La música sigue. Al volver, se abre donde estaba. Detrás de otra ventana solo dibuja una vez por segundo.
@@ -63,11 +71,15 @@ powershell -ExecutionPolicy Bypass -File instalador\crear.ps1
 | `online.blood` | Estado de la cuenta: envíos, errores, límites y reproductor |
 | `queue.blood` | Cola local, aleatorio y repetición |
 | `library.blood` | Canciones, playlists, favoritas y letras `.lrc` |
+| `collage.blood`, `native/letters_win.c` | Letra animada: tiempos, colocación y cámara, y las letras en triángulos |
+| `tones.blood` | Colores de la letra animada a partir de la carátula |
 | `eq.blood` | Ecualizador de 6 bandas |
 | `audio.blood`, `native/bloodify_win.c` | Audio, etiquetas y diálogos de Windows |
 | `net.blood`, `native/net_win.c` | HTTPS, imágenes, vuelta del navegador y cifrado de Windows |
+| `media.blood`, `native/media_win.c` | Canción, posición y botones para los controles multimedia de Windows |
 | `native/player_win.c` | Arranque, avisos y cierre de Soloist |
 | `native/window_win.c` | Icono, si la ventana está a la vista, y el relevo ligero mientras descansa |
+| `fuentes/` | Fuentes de la letra animada; van junto al ejecutable |
 | `instalador/` | Instalador, desinstalador y el script que los crea |
 
 ## Datos y privacidad

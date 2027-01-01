@@ -32,4 +32,9 @@ No se ha incluido el módulo `playplay` de Mystify, ni su cliente interno de Spo
 
 El programa incluye la biblioteca estándar y el paquete `ui` de [Blood](https://github.com/anomalyco/blood), con licencia MIT, Copyright (c) 2026 Anomaly. Su licencia y los avisos de terceros están en `licencias/blood`, y también en el `AVISOS.txt` que acompaña a la aplicación instalada.
 
+La letra animada usa estas fuentes, pasadas a TrueType. Sus licencias están en `licencias/fuentes`:
+
+- SIL Open Font License 1.1: Alfa Slab One (Copyright 2016 The Alfa Slab One Project Authors, con el nombre reservado «Alfa Slab»), Anton (2020 The Anton Project Authors), Archivo Black (2017 The Archivo Black Project Authors), Bebas Neue (2019 The Bebas Neue Project Authors), Instrument Serif (2022 The Instrument Serif Project Authors), Pacifico (2018 The Pacifico Project Authors) y Playfair Display (2017 The Playfair Display Project Authors, con el nombre reservado «Playfair Display»).
+- Apache License 2.0: Permanent Marker (Copyright (c) 2010 by Font Diner, Inc.).
+
 Soloist es de Spotify y no se distribuye aquí: cada persona lo descarga de la página de Spotify y acepta sus condiciones.

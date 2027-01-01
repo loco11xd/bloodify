@@ -18,7 +18,9 @@ try {
 } finally { $env:BLOOD_CPU = $cpu; Pop-Location }
 
 Copy-Item "$root\bloodify.ico" $out -Force
-$notices = "$root\NOTICE.md", "$root\licencias\blood\LICENSE", "$root\licencias\blood\THIRD-PARTY-NOTICES.md", "$root\licencias\blood\UNICODE-LICENSE.txt" | ForEach-Object { [IO.File]::ReadAllText($_) }
+$null = New-Item -ItemType Directory -Force "$out\fuentes"
+Copy-Item "$root\fuentes\*.ttf" "$out\fuentes" -Force
+$notices = "$root\NOTICE.md", "$root\licencias\blood\LICENSE", "$root\licencias\blood\THIRD-PARTY-NOTICES.md", "$root\licencias\blood\UNICODE-LICENSE.txt", "$root\licencias\fuentes\OFL-1.1.txt", "$root\licencias\fuentes\Apache-2.0.txt" | ForEach-Object { [IO.File]::ReadAllText($_) }
 [IO.File]::WriteAllText("$out\AVISOS.txt", ($notices -join "`n`n----------`n`n"), (New-Object Text.UTF8Encoding $true))
 Copy-Item "$PSScriptRoot\instalador.manifest" $out -Force
 Push-Location $out

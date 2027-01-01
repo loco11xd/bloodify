@@ -1,0 +1,37 @@
+namespace bloodify.tones
+
+fn flat(r: u8, g: u8, b: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..4096u64 {
+        out.push(r)
+        out.push(g)
+        out.push(b)
+        out.push(255)
+    }
+    out
+}
+
+fn near(a: u32, b: u32) -> bool {
+    for s in [0u32, 8, 16] {
+        let x = (a >> s) & 255
+        let y = (b >> s) & 255
+        if std.num.max(x, y) - std.num.min(x, y) > 2 { return false }
+    }
+    true
+}
+
+test "los colores van y vuelven" {
+    for c in [0xC0392Bu32, 0x1E90FF, 0x808080, 0xF5E663, 0x102030] { assert near(from_lch(to_lch(c)), c) }
+}
+
+test "el fondo se calma y las palabras se leen sobre cualquier carátula" {
+    for c in [(220u8, 20u8, 30u8), (20, 60, 200), (240, 230, 80), (250, 250, 250), (5, 5, 5), (120, 85, 60), (90, 200, 120)] {
+        let px = flat(c.0, c.1, c.2)
+        let h = study(px.view_of(), 64) ?? Hues { pick: 0, second: 0, third: 0 }
+        let s = scheme(h)
+        assert contrast(s.text, s.bg) >= 1.5 && contrast(s.accent, s.bg) >= 1.5 && contrast(s.read, s.bg) >= 4.0
+        assert s.text != s.accent
+    }
+    assert to_lch(calm(0xDC141E)).c < to_lch(0xDC141E).c
+    assert study(flat(1, 2, 3)[0..8], 64) is .None
+}

@@ -1,0 +1,50 @@
+/// Lo que suena en este equipo, contado a Windows: panel de volumen, teclas multimedia y cualquier
+/// programa que lo pregunte, como un fondo de pantalla con letras.
+namespace bloodify.media
+
+pub extern service Native {
+    fn song(title: [u8], artist: [u8], album: [u8]) = "bloodify_media_song"
+    fn art(data: [u8], side: u32) = "bloodify_media_art"
+    fn state(state: i32, at_ms: i64, length_ms: i64) = "bloodify_media_state"
+    fn button() -> i32 = "bloodify_media_button"
+    fn stop() = "bloodify_media_stop"
+}
+
+/// Cada cuánto se repite la posición mientras suena, y cuánto tiene que desviarse para ser un salto.
+const REPEAT_NS: u64 = 5000000000
+const JUMP_MS: u64 = 1500
+
+/// Lo último que se le dijo a Windows.
+pub struct Told {
+    pub key: str = ""
+    pub playing: bool = false
+    pub at_ms: u64 = 0
+    pub when: u64 = 0
+}
+
+/// Si hay que volver a decir la posición: al empezar, pausar, seguir o saltar, y cada pocos segundos.
+pub fn Told.due(t: Told, playing: bool, at_ms: u64, now: u64) -> bool {
+    if playing != t.playing { return true }
+    let ran = if playing && now > t.when { (now - t.when) / 1000000 } else { 0 }
+    let hoped = t.at_ms + ran
+    let off = if at_ms > hoped { at_ms - hoped } else { hoped - at_ms }
+    off > JUMP_MS || (playing && now >= t.when + REPEAT_NS)
+}
+
+/// La canción que suena aquí, o vacío. Lo que suena en el móvil o en otro equipo no es cosa de este.
+pub fn key_of(a: bloodify.app.App) -> str {
+    if a.remote {
+        if a.acc.player.track is .Some(t) && a.acc.sounds_here() { t.uri.clone() } else { "" }
+    } else if a.now is .Some(s) && a.state is .Playing | .Paused | .Loading { "${s.id}" } else { "" }
+}
+
+/// Qué acción de la app pide un botón de Windows.
+pub fn press(button: i32, playing: bool) -> Option<bloodify.app.Msg> {
+    match button {
+        0 => if playing { .None } else { .Some(.PlayPause) }
+        1 => if playing { .Some(.PlayPause) } else { .None }
+        6 => .Some(.Next)
+        7 => .Some(.Previous)
+        _ => .None
+    }
+}

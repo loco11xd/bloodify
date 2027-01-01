@@ -663,7 +663,8 @@ fn lyrics(a: bloodify.app.App, n: Now, h: f32, mut v: ui.View<bloodify.app.Msg>)
     let look = v.style(ui.Style { radius: 26.0, bg: .Some(tint), clip_children: true })
     let lines = if a.remote { a.acc.words.clone() } else { a.lyrics.clone() }
     v.col("lyrics", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.xy(40.0, 26.0), style: look }) { mut v =>
-        v.row("top", ui.Box { align: .Center }) { mut v =>
+        v.row("top", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            bloodify.kit.icon(mut v, "swap", bloodify.kit.SWAP, "Cambiar a la letra animada", 15.0, bloodify.kit.white(), .SwapLyrics)
             bloodify.kit.one_line(mut v, "t", "${n.title} · ${n.artist}", 14.0, ui.FACE_SEMIBOLD, bloodify.kit.tone(0.8))
             bloodify.kit.icon(mut v, "close", bloodify.kit.CLOSE, "Cerrar la letra", 14.0, bloodify.kit.white(), .Back)
         }
@@ -683,6 +684,27 @@ fn lyrics(a: bloodify.app.App, n: Now, h: f32, mut v: ui.View<bloodify.app.Msg>)
         } else {
             let st = v.style(bloodify.kit.line(20.0, ui.FACE_BOLD, bloodify.kit.white()))
             v.text_box("none", if a.remote { "No se ha encontrado la letra de esta canción." } else { "Sin letra. BLOODIFY lee archivos .lrc con el mismo nombre que la canción." }, .Fill, .Hug, st)
+        }
+    }
+}
+
+/// Lo que se ve de la letra por encima de la barra, en puntos.
+pub fn stage_size(a: bloodify.app.App, vp: ui.Size) -> (f32, f32) { (center_width(a, vp), vp.h - GAP * 3.0 - 44.0 - BAR_ROOM) }
+
+fn center_width(a: bloodify.app.App, vp: ui.Size) -> f32 {
+    std.f32.max(vp.w - SIDE - GAP * 3.0 - if a.panel is .Closed { 0.0 } else { SIDE + GAP }, 300.0)
+}
+
+/// La letra animada. Las palabras llegan ya en triángulos; encima van solo los dos botones.
+fn dancing(a: bloodify.app.App, mut v: ui.View<bloodify.app.Msg>) {
+    let read = ui.Color.from_rgb(a.tones.read, 1.0)
+    let look = v.style(ui.Style { radius: 26.0, bg: .Some(ui.Color.from_rgb(a.tones.bg, 1.0)), clip_children: true })
+    let chip = v.style(ui.Style { radius: 17.0, bg: .Some(ui.Color.from_rgb(a.tones.bg, 0.86)) })
+    v.stack("lyrics", ui.Box { h: .Fill, style: look }) { mut v =>
+        v.tris(a.mesh.view_of()[0..a.mesh_len])
+        v.row("top", ui.Box { align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(40.0, 26.0) }) { mut v =>
+            v.row("in", ui.Box { w: .Hug, style: chip }) { mut v => bloodify.kit.icon_on(mut v, "swap", bloodify.kit.SWAP, "Cambiar a la letra normal", 15.0, read, read, .SwapLyrics) }
+            v.row("out", ui.Box { w: .Hug, style: chip }) { mut v => bloodify.kit.icon_on(mut v, "close", bloodify.kit.CLOSE, "Cerrar la letra", 14.0, read, read, .Back) }
         }
     }
 }
@@ -912,7 +934,7 @@ pub fn draw(a: bloodify.app.App, mut v: ui.View<bloodify.app.Msg>) {
     let n = now_of(a)
     let vp = v.vp()
     let open = !(a.panel is .Closed)
-    let w = std.f32.max(vp.w - SIDE - GAP * 3.0 - if open { SIDE + GAP } else { 0.0 }, 300.0)
+    let w = center_width(a, vp)
     let sky = v.style(ui.Style { gradient: .Some(ui.Gradient { from: bloodify.kit.bg_top(), to: bloodify.kit.bg_bottom(), vertical: true }) })
     v.key(.Space, ui.Mods {}, .PlayPause)
     v.key(.Right, ui.Mods { cmd: true }, .Next)
@@ -928,7 +950,7 @@ pub fn draw(a: bloodify.app.App, mut v: ui.View<bloodify.app.Msg>) {
             v.col("center", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
                 search_bar(a, w, mut v)
                 banner(a, mut v)
-                if a.page is .Lyrics { lyrics(a, n, vp.h, mut v) } else { page(a, w - 16.0, mut v) }
+                if a.dances() { dancing(a, mut v) } else if a.page is .Lyrics { lyrics(a, n, vp.h, mut v) } else { page(a, w - 16.0, mut v) }
             }
             if open { inspector(a, mut v) }
         }

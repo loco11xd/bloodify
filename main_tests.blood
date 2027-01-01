@@ -1,0 +1,29 @@
+namespace bloodify
+
+test "mover la letra animada cambia los triángulos que se pintan, no solo los de origen" {
+    let song = bloodify.library.Song { id: 1, path: "C:/m/a.mp3", title: "Uno", artist: "Dos", album: "Tres", track: 1 }
+    let a = bloodify.app.App { lib: bloodify.library.Library {}, page: .Lyrics, now: .Some(song) }
+    a.lib.collage = true
+    let ink = ui.Color.from_rgb(0xFFFFFF, 1.0)
+    a.mesh = [ui.engine.tri_solid(100.0, 200.0, 180.0, 200.0, 100.0, 260.0, ink, 1.0, ui.engine.NO_CLIP, 0)]
+    a.mesh_len = 1
+    let sh = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<bloodify.app.Msg>(2048, 1240.0, 780.0)
+    let _ = scene.step_outline_with(a, mut sh, ui.OutlineText { advance: 8.5 }, bloodify.view.draw)
+    assert scene.slab.shown.tris.len() == 1
+    let clip = std.simd.u32x4.to_array(scene.slab.shown.tris[0].meta)[0]
+
+    a.mesh = [
+        ui.engine.tri_solid(300.0, 200.0, 380.0, 200.0, 300.0, 260.0, ink, 1.0, ui.engine.NO_CLIP, 0)
+        ui.engine.tri_solid(400.0, 200.0, 480.0, 200.0, 400.0, 260.0, ink, 1.0, ui.engine.NO_CLIP, 0)
+    ]
+    a.mesh_len = 2
+    assert swap_mesh(mut scene, a)
+    assert scene.slab.shown.tris.len() == 2 && scene.slab.shown.tri_nodes.len() == 2
+    assert std.simd.f32x2.to_array(scene.slab.shown.tris[0].a)[0] == 300.0
+    // Sigue recortada por el panel.
+    assert std.simd.u32x4.to_array(scene.slab.shown.tris[1].meta)[0] == clip
+    // Y lo que llega a la tarjeta gráfica es lo nuevo.
+    sh.encode(scene, .Paint)
+    assert sh.core.fb.tris.len() == 2
+}

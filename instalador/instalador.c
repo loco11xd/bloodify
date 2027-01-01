@@ -20,8 +20,12 @@
 
 enum { DONE = 0, CANCELLED = 1, FAILED = 2, IN_USE = 3 };
 
+#define FONTS L"fuentes"
 static const struct { int id; const wchar_t *name; } FILES[] = {
     { 101, L"BLOODIFY.exe" }, { 102, L"bloodify.ico" }, { 103, L"AVISOS.txt" },
+    { 104, L"fuentes\\Anton.ttf" }, { 105, L"fuentes\\Bebas Neue.ttf" }, { 106, L"fuentes\\Archivo Black.ttf" },
+    { 107, L"fuentes\\Alfa Slab One.ttf" }, { 108, L"fuentes\\Playfair Display Italic.ttf" }, { 109, L"fuentes\\Instrument Serif Italic.ttf" },
+    { 110, L"fuentes\\Permanent Marker.ttf" }, { 111, L"fuentes\\Pacifico.ttf" },
 };
 #define FILE_COUNT (sizeof FILES / sizeof *FILES)
 
@@ -166,6 +170,8 @@ static int install(const wchar_t *dir, BOOL desktop) {
     int made = SHCreateDirectoryExW(NULL, dir, NULL);
     if (made != ERROR_SUCCESS && made != ERROR_ALREADY_EXISTS && made != ERROR_FILE_EXISTS) return fail(L"No se puede crear la carpeta de instalación.");
     if (!wait_closed(dir)) return g_silent ? IN_USE : CANCELLED;
+    if (!join(path, dir, FONTS)) return fail(L"La ruta de instalación es demasiado larga.");
+    CreateDirectoryW(path, NULL);
     for (size_t i = 0; i < FILE_COUNT; i++) {
         if (!join(path, dir, FILES[i].name) || !unpack(FILES[i].id, path)) return fail(L"No se pueden copiar los archivos. Comprueba que queda espacio en el disco y que el antivirus no lo impide.");
     }
@@ -202,6 +208,7 @@ static int uninstall(void) {
         if (join(away, temp, path)) MoveFileExW(self, away, MOVEFILE_REPLACE_EXISTING);
     }
     SetCurrentDirectoryW(temp);
+    if (join(path, dir, FONTS)) RemoveDirectoryW(path);
     RemoveDirectoryW(dir); // Solo si está vacía: lo que haya puesto el usuario se queda.
     ask(L"BLOODIFY se ha desinstalado", L"Tus ajustes, tu sesión y la clave de Soloist siguen en la carpeta «.bloodify» de tu usuario, por si vuelves. Si no los quieres, borra esa carpeta.", NULL, 0, TDCBF_CLOSE_BUTTON, NULL, NULL, IDCLOSE);
     return DONE;

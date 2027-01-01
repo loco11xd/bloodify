@@ -1,0 +1,696 @@
+/// La letra animada «Collage»: palabras de tamaños muy distintos, apretadas en un bloque por
+/// verso, que se escriben al cantarse mientras una cámara las sigue. Es la del wallpaper
+/// «lyrics-edit» del autor. Aquí está la cuenta; `native/letters_win.c` da la forma de las letras.
+namespace bloodify.collage
+
+pub extern service Letters {
+    fn measure(font: u32, text: [u8], mut out: [f32]) -> i32 = "bloodify_letters_measure"
+    fn put(font: u32, text: [u8], how: [f32], mut out: [ui.engine.TriInst], at: u64) -> u64 = "bloodify_letters_put"
+}
+
+/// Tinta de un texto a tamaño 1: ancho, bordes, alto sobre la base y por debajo.
+@derive(Copy, Show)
+pub struct Ink { pub width: f32, pub left: f32, pub right: f32, pub up: f32, pub down: f32, pub missing: u64 }
+
+pub service Inks { fn ink(font: u32, text: str) -> Ink }
+
+pub layer Inks.Real: Inks needs { Letters } {
+    fn ink(font: u32, text: str) -> Ink {
+        let raw: Vec<f32> = Vec.filled(6, 0.0)
+        let missing = {
+            let out: [f32] = raw.items.slice_mut(0, 6)
+            Letters.measure(font, std.bytes.of_str(text), mut out)
+        }
+        Ink { width: raw[0], left: raw[1], right: raw[2], up: raw[3], down: std.f32.max(raw[4], 0.0), missing: std.num.max(missing, 0).to_u64() }
+    }
+}
+
+// Las mismas posiciones que en `letters_win.c`.
+const STRONG: [u32; 4] = [0, 1, 2, 3]
+const SOFT: [u32; 2] = [4, 5]
+const LOUD: [u32; 4] = [6, 7, 3, 2]
+const PACIFICO: u32 = 7
+const SYSTEM: [u32; 5] = [8, 9, 10, 11, 12]
+const SYMBOL: u32 = 13
+
+const SILENCE: f64 = 4.0
+const NEVER: f64 = 1000000000.0
+const WORD_GAP: f32 = 0.22
+const ROW_LETTERS: u64 = 8
+/// Triángulos que caben en un fotograma.
+pub const MESH: u64 = 24000
+
+// --- Palabras y tiempos ---
+
+@derive(Eq, Show)
+pub struct Token { pub text: str, pub glue: bool }
+
+fn is_han(u: u32) -> bool { (u >= 0x4E00 && u <= 0x9FFF) || (u >= 0x3400 && u <= 0x4DBF) }
+fn is_kana(u: u32) -> bool { u >= 0x3040 && u <= 0x30FF }
+fn is_hangul(u: u32) -> bool { u >= 0xAC00 && u <= 0xD7AF }
+fn is_vowel(u: u32) -> bool {
+    u == 97 || u == 101 || u == 105 || u == 111 || u == 117 || u == 121
+        || (u >= 0xE0 && u <= 0xE6) || (u >= 0xE8 && u <= 0xEF) || (u >= 0xF2 && u <= 0xF6) || (u >= 0xF9 && u <= 0xFD)
+}
+
+fn count(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+/// Separa las palabras. El japonés y el chino no llevan espacios: van de dos en dos signos.
+pub fn split(text: str) -> Vec<Token> {
+    let out: Vec<Token> = []
+    for chunk in text.split(" ") {
+        if chunk.trim().is_empty() { continue }
+        let tight = false
+        for c in chunk.chars() {
+            let u: u32 = c
+            if is_han(u) || is_kana(u) { tight = true }
+        }
+        if !tight {
+            out.push(Token { text: chunk.trim().clone(), glue: false })
+            continue
+        }
+        let from: u64 = 0
+        let at: u64 = 0
+        let n: u64 = 0
+        for c in chunk.chars() {
+            let u: u32 = c
+            at += if u < 0x80 { 1 } else if u < 0x800 { 2 } else if u < 0x10000 { 3 } else { 4 }
+            n += 1
+            if n % 2 == 0 || at == chunk.len() {
+                out.push(Token { text: chunk[from..at].clone(), glue: from > 0 })
+                from = at
+            }
+        }
+    }
+    out
+}
+
+/// Lo que se tarda en cantar una palabra: sus sílabas y un poco por su largo.
+pub fn weigh(word: str) -> f64 {
+    let signs: u64 = 0
+    let groups: u64 = 0
+    let inside = false
+    for c in std.text.lower(word).chars() {
+        let u: u32 = c
+        if is_han(u) { signs += 2 } else if is_kana(u) || is_hangul(u) { signs += 1 }
+        let vowel = is_vowel(u)
+        if vowel && !inside { groups += 1 }
+        inside = vowel
+    }
+    let n = count(word).to_f64()
+    let beats = if signs + groups > 0 { (signs + groups).to_f64() } else { n / 2.5 }
+    std.f64.max(1.0, beats) + n * 0.15
+}
+
+/// Una línea lista para dibujarse: sus palabras y el segundo en que empieza cada una.
+pub struct Sung {
+    pub at: f64
+    pub end: f64
+    pub words: Vec<Token> = []
+    pub starts: Vec<f64> = []
+    /// Cuándo se limpia la pantalla después, si sigue un silencio.
+    pub clear: f64 = NEVER
+    /// Tramo de canción al que pertenece: cambia con cada silencio.
+    pub part: u64 = 0
+}
+
+fn has_letters(text: str) -> bool {
+    for c in text.chars() {
+        let u: u32 = c
+        if (u >= 48 && u <= 57) || (u >= 65 && u <= 90) || (u >= 97 && u <= 122) || (u >= 0xC0 && u < 0x2000) || u >= 0x3040 { return u != 0x266A && u != 0x266B }
+    }
+    false
+}
+
+/// Reparte el tiempo de cada verso entre sus palabras, al ritmo de los versos más rápidos.
+pub fn prepare(lines: Vec<bloodify.library.Line>) -> Vec<Sung> {
+    let out: Vec<Sung> = []
+    for i in 0..lines.len() {
+        let at = lines[i].at_ms.to_f64() / 1000.0
+        let end = if i + 1 < lines.len() { lines[i + 1].at_ms.to_f64() / 1000.0 } else { at + 5.0 }
+        out.push(Sung { at, end, words: if has_letters(lines[i].text) { split(lines[i].text) } else { [] } })
+    }
+    let paces: Vec<u64> = []
+    for l in out {
+        let sum: f64 = 0.0
+        for w in l.words { sum += weigh(w.text) }
+        if l.words.len() > 1 && l.end > l.at { paces.push(((l.end - l.at) / sum * 1000000.0).to_u64()) }
+    }
+    paces.sort()
+    let pace = if paces.len() > 0 { paces[paces.len() / 4].to_f64() / 1000000.0 } else { 0.25 }
+    let sung: Vec<u64> = []
+    for i in 0..out.len() {
+        let sum: f64 = 0.0
+        for w in out[i].words { sum += weigh(w.text) }
+        let span = std.f64.min((out[i].end - out[i].at) * 0.85, sum * pace)
+        let past: f64 = 0.0
+        let starts: Vec<f64> = []
+        for w in out[i].words {
+            starts.push(out[i].at + span * past / sum)
+            past += weigh(w.text)
+        }
+        out[i].starts = starts
+        if out[i].words.len() > 0 { sung.push(i) }
+    }
+    let part: u64 = 0
+    for k in 0..sung.len() {
+        let i = sung[k]
+        let last = out[i].starts[out[i].starts.len() - 1]
+        let stop = std.f64.max(last, std.f64.min(out[i].end, last + 1.5))
+        let next = if k + 1 < sung.len() { out[sung[k + 1]].at } else { NEVER }
+        out[i].part = part
+        if next - stop >= SILENCE {
+            out[i].clear = stop + 1.0
+            part += 1
+        }
+    }
+    out
+}
+
+/// El árabe, el hindi o el tailandés unen o apilan sus letras: sueltas no se leen.
+pub fn can_draw(lines: Vec<bloodify.library.Line>) -> bool {
+    for l in lines {
+        for c in l.text.chars() {
+            let u: u32 = c
+            if u >= 0x0590 && u < 0x1100 { return false }
+        }
+    }
+    true
+}
+
+// --- Lo escrito ---
+
+@derive(Copy, Show)
+pub struct Box { pub x0: f32, pub y0: f32, pub x1: f32, pub y1: f32 }
+
+pub struct Word {
+    pub text: str
+    pub font: u32
+    pub size: f32
+    /// Principio de la base, y centro con su medio ancho y medio alto.
+    pub x: f32
+    pub y: f32
+    pub cx: f32
+    pub cy: f32
+    pub rx: f32
+    pub ry: f32
+    pub at: f64
+    pub accent: bool
+    /// Retraso entre letras.
+    pub step: f32
+}
+
+pub struct Verse {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub a: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    pub box: Box = Box { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 }
+    pub words: Vec<Word> = []
+    /// Ya cantado al llegar: aparece entero.
+    pub still: bool = false
+    pub born: f64 = 0.0
+    pub left: Option<f64> = .None
+    pub note: bool = false
+}
+
+@derive(Copy, Show)
+pub struct Camera {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub a: f32 = 0.0
+    pub z: f32 = 1.0
+    vx: f32 = 0.0
+    vy: f32 = 0.0
+    va: f32 = 0.0
+    vz: f32 = 0.0
+}
+
+@derive(Copy, Eq, Show)
+pub enum Shown { Nothing, Quiet, Line(u64) }
+
+pub struct Stage {
+    pub lines: Vec<Sung> = []
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    pub verses: Vec<Verse> = []
+    leaving: Vec<Verse> = []
+    ghost: Vec<Verse> = []
+    ghost_cam: Camera = Camera {}
+    ghost_at: f64 = -9.0
+    ghost_t: f64 = 0.0
+    entered: f64 = -9.0
+    pub trail: Vec<Box> = []
+    turned: f64 = -9.0
+    accent: bool = false
+    pub shown: Shown = .Nothing
+    note_after: Option<u64> = .None
+    note_since: f64 = 0.0
+    pub cam: Camera = Camera {}
+    pub run: f64 = -1.0
+    clock: f64 = 0.0
+    seed: u64 = 1
+    strong: u32 = 0
+    soft: u32 = 4
+    loud: u32 = 6
+}
+
+struct Row {
+    words: Vec<u64>
+    hot: bool
+    font: u32 = 0
+    shown: Vec<str> = []
+    inks: Vec<Ink> = []
+    wide: f32 = 0.0
+    over: f32 = 0.0
+    up: f32 = 0.0
+    high: f32 = 0.0
+    size: f32 = 0.0
+    w: f32 = 0.0
+    h: f32 = 0.0
+    x: f32 = 0.0
+    y: f32 = 0.0
+    accent: bool = false
+}
+
+fn cos90(a: f32) -> f32 { std.f32.round(std.f32.cos(a * 0.017453293)) }
+fn sin90(a: f32) -> f32 { std.f32.round(std.f32.sin(a * 0.017453293)) }
+fn lies(a: f32) -> bool { std.f32.abs(sin90(a)) > 0.5 }
+
+/// Del sitio de un verso al mundo.
+fn place(x0: f32, y0: f32, a: f32, x: f32, y: f32) -> (f32, f32) {
+    let c = cos90(a)
+    let s = sin90(a)
+    (x0 + x * c - y * s, y0 + x * s + y * c)
+}
+
+fn box_of(x0: f32, y0: f32, a: f32, w: f32, h: f32) -> Box {
+    let p = place(x0, y0, a, 0.0, 0.0)
+    let q = place(x0, y0, a, w, h)
+    Box { x0: std.f32.min(p.0, q.0), y0: std.f32.min(p.1, q.1), x1: std.f32.max(p.0, q.0), y1: std.f32.max(p.1, q.1) }
+}
+
+fn Stage.roll(mut s: Stage) -> f32 {
+    s.seed = s.seed ^ (s.seed << 13)
+    s.seed = s.seed ^ (s.seed >> 7)
+    s.seed = s.seed ^ (s.seed << 17)
+    (s.seed >> 40).to_f32() / 16777216.0
+}
+fn Stage.any(mut s: Stage, n: u64) -> u64 { std.num.min((s.roll() * n.to_f32()).to_u64(), n - 1) }
+
+/// Otra canción: se empieza de cero, con fuentes elegidas al azar.
+pub fn start(lines: Vec<bloodify.library.Line>, seed: u64) -> Stage {
+    let s = Stage { lines: prepare(lines), seed: seed | 1 }
+    for _ in 0..4u64 { let _ = s.roll() }
+    s.strong = STRONG[s.any(4)]
+    s.soft = SOFT[s.any(2)]
+    let loud: Vec<u32> = [f for f in LOUD if f != s.strong]
+    s.loud = loud[s.any(loud.len())]
+    s
+}
+
+/// La fuente que tenga todas las letras del verso: la elegida o una de Windows.
+fn font_for(wanted: u32, text: str) -> u32 needs { Inks } {
+    let best = wanted
+    let least = Inks.ink(wanted, text).missing
+    for f in SYSTEM {
+        if least == 0 { break }
+        let n = Inks.ink(f, text).missing
+        if n < least {
+            least = n
+            best = f
+        }
+    }
+    best
+}
+
+fn Stage.rows(mut s: Stage, line: Option<u64>) -> Vec<Row> needs { Inks } {
+    let words: Vec<Token> = if line is .Some(i) { s.lines[i].words.clone() } else { [Token { text: "♪", glue: false }] }
+    let n = if line is .Some(i) { i + 1 } else { 0 }
+    let hot: u64 = 0
+    let most: u64 = 0
+    let sizes: Vec<u64> = []
+    let whole = ""
+    for i in 0..words.len() {
+        let size: u64 = 0
+        let extra: u64 = 0
+        for c in words[i].text.chars() {
+            let u: u32 = c
+            size += if is_han(u) || is_kana(u) { 2 } else { 1 }
+            if is_han(u) { extra += 1 }
+        }
+        sizes.push(size)
+        if size + extra > most {
+            most = size + extra
+            hot = i
+        }
+        whole = "${whole}${words[i].text}"
+    }
+    let rows: Vec<Row> = []
+    let len: u64 = 0
+    for i in 0..words.len() {
+        let last = rows.len()
+        if last == 0 || rows[last - 1].hot != (i == hot) || len + sizes[i] > ROW_LETTERS {
+            rows.push(Row { words: [i], hot: i == hot })
+            len = sizes[i]
+        } else {
+            rows[last - 1].words.push(i)
+            len += sizes[i]
+        }
+    }
+    for k in 0..rows.len() {
+        let soft = !rows[k].hot && (k + n) % 3 == 1
+        let font = if line is .None { SYMBOL } else { font_for(if rows[k].hot { s.loud } else if soft { s.soft } else { s.strong }, whole) }
+        let as_is = font == PACIFICO || (!rows[k].hot && (k + n) % 2 == 1)
+        rows[k].font = font
+        let box = Box { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 }
+        let pen: f32 = 0.0
+        for j in 0..rows[k].words.len() {
+            let w = words[rows[k].words[j]].clone()
+            let text = if soft { std.text.lower(w.text) } else if as_is { w.text.clone() } else { std.text.upper(w.text) }
+            let ink = Inks.ink(font, text)
+            if j > 0 && !w.glue { pen += WORD_GAP }
+            box.x0 = std.f32.min(box.x0, pen + ink.left)
+            box.x1 = std.f32.max(box.x1, pen + ink.right)
+            box.y0 = std.f32.max(box.y0, ink.up)
+            box.y1 = std.f32.max(box.y1, ink.down)
+            pen += ink.width
+            rows[k].shown.push(text)
+            rows[k].inks.push(ink)
+        }
+        rows[k].wide = std.f32.max(pen, 0.05)
+        rows[k].over = std.f32.max(0.0, std.f32.max(-box.x0, box.x1 - pen))
+        rows[k].up = box.y0
+        rows[k].high = std.f32.max(box.y0 + box.y1, 0.05)
+    }
+    rows
+}
+
+/// Escribe un verso como un bloque de filas apretadas y lo pega al anterior. Sin línea, la nota.
+fn Stage.piece(mut s: Stage, line: Option<u64>, still: bool, t: f64) needs { Inks } {
+    let rows = s.rows(line)
+    let gap = s.h * 0.007
+    let full = s.w * 0.42
+    let single = line is .Some(i) && s.lines[i].words.len() == 1
+    let much: f32 = 0.0
+    for k in 0..rows.len() {
+        let main = rows[k].hot && !single
+        if main { much = 1.0 } else {
+            let pool: Vec<f32> = [m for m in [0.28f32, 0.42, 0.6, 0.8] if m != much]
+            much = pool[s.any(pool.len())]
+        }
+        s.accent = main || !s.accent
+        rows[k].accent = s.accent
+        rows[k].hot = main
+        let tall = if line is .None { 0.42 } else if main || s.roll() < 0.15 { 0.32 } else { 0.17 }
+        let size = std.f32.min(full * much / (rows[k].wide + 2.0 * rows[k].over), s.h * tall / rows[k].high)
+        rows[k].size = size
+        rows[k].w = (rows[k].wide + 2.0 * rows[k].over) * size
+        rows[k].h = rows[k].high * size
+    }
+    // Las filas pequeñas pueden ir al lado de la grande que sigue; las demás, debajo y a un borde.
+    let y: f32 = 0.0
+    let x: f32 = 0.0
+    let wide: f32 = 0.0
+    let k: u64 = 0
+    while k < rows.len() {
+        let from = k
+        k += 1
+        while k < rows.len() && k - from < 3 && !rows[k - 1].hot && rows[k - 1].w < rows[k].w * 0.5 && s.roll() < 0.7 { k += 1 }
+        let big = k - 1
+        let side: f32 = 0.0
+        let stack = -gap
+        for g in from..big {
+            side = std.f32.max(side, rows[g].w + gap)
+            stack += rows[g].h + gap
+        }
+        let h = std.f32.max(rows[big].h, stack)
+        let w = side + rows[big].w
+        if wide > 0.0 { x += (wide - w) * [0.0f32, 1.0, 0.4][s.any(3)] }
+        let sy = if big > from { y + (h - stack) * [0.0f32, 1.0][s.any(2)] } else { y }
+        for g in from..big {
+            rows[g].x = x + side - gap - rows[g].w
+            rows[g].y = sy
+            sy += rows[g].h + gap
+        }
+        rows[big].x = x + side
+        rows[big].y = y + (h - rows[big].h) / 2.0
+        y += h + gap
+        wide = w
+    }
+    let left = rows[0].x
+    for r in rows { left = std.f32.min(left, r.x) }
+    let v = Verse { still, born: s.clock, note: line is .None, h: y - gap }
+    for r in rows { v.w = std.f32.max(v.w, r.x + r.w - left) }
+    s.settle(mut v, if line is .Some(i) { s.lines[i].at } else { s.turned + 3.0 }, gap)
+    for r in rows {
+        let pen: f32 = 0.0
+        for j in 0..r.words.len() {
+            let i = r.words[j]
+            let ink = r.inks[j]
+            if j > 0 && !(line is .Some(l) && s.lines[l].words[i].glue) { pen += WORD_GAP * r.size }
+            let at = place(v.x, v.y, v.a, r.x - left + r.over * r.size + pen, r.y + r.up * r.size)
+            let half = ink.width * r.size / 2.0
+            let mid = place(v.x, v.y, v.a, r.x - left + r.over * r.size + pen + half, r.y + r.h / 2.0)
+            let (rx, ry) = if lies(v.a) { (r.h / 2.0, half) } else { (half, r.h / 2.0) }
+            v.words.push(Word {
+                text: r.shown[j].clone(), font: r.font, size: r.size, x: at.0, y: at.1, cx: mid.0, cy: mid.1, rx, ry
+                at: if line is .Some(l) { s.lines[l].starts[i] } else { t }
+                accent: r.accent, step: std.f32.min(0.045, 0.3 / std.num.max(count(r.shown[j]), 1).to_f32())
+            })
+            pen += ink.width * r.size
+        }
+    }
+    s.verses.push(v)
+}
+
+fn Stage.free(s: Stage, b: Box, gap: f32) -> bool {
+    for o in s.trail {
+        let x = std.f32.min(b.x1, o.x1) - std.f32.max(b.x0, o.x0)
+        let y = std.f32.min(b.y1, o.y1) - std.f32.max(b.y0, o.y0)
+        if !(x < -gap * 0.9 || y < -gap * 0.9) { return false }
+    }
+    true
+}
+
+/// Dónde va el verso: gira a un lado o sigue recto. El camino acaba bajando, nunca sube, y no pisa
+/// nada de lo escrito desde la última limpieza.
+fn Stage.settle(mut s: Stage, mut v: Verse, at: f64, gap: f32) {
+    if s.verses.len() == 0 {
+        s.trail = []
+    } else {
+        let p = s.verses[s.verses.len() - 1]
+        let (pa, pw, ph, px, py, pb) = (p.a, p.w, p.h, p.x, p.y, p.box)
+        let on = (pa, [0.0f32, pw - v.w][s.any(2)], ph + gap)
+        let right = (pa - 90.0, pw + gap, ph)
+        let down = (pa + 90.0, pw, ph + gap)
+        let bend = if s.roll() < 0.5 { [right, down] } else { [down, right] }
+        let more = [(pa - 90.0, pw + gap, v.w), (pa + 90.0, v.h, ph + gap), (pa, pw - v.w, ph + gap), (pa, 0.0, ph + gap)]
+        let spots = if at - s.turned >= 3.0 || at < s.turned {
+            [bend[0], bend[1], more[0], more[1], more[2], more[3], on]
+        } else {
+            [on, more[2], more[3], bend[0], bend[1], more[0], more[1]]
+        }
+        let found = false
+        for (a, x, y) in spots {
+            if found || std.f32.cos(a * 0.017453293) <= -0.5 { continue }
+            let q = place(px, py, pa, x, y)
+            if s.free(box_of(q.0, q.1, a, v.w, v.h), gap) {
+                found = true
+                v.a = a
+                v.x = q.0
+                v.y = q.1
+            }
+        }
+        if !found {
+            // Debajo de todo siempre hay sitio.
+            v.a = std.f32.round(pa / 360.0) * 360.0
+            v.x = (pb.x0 + pb.x1 - v.w) / 2.0
+            v.y = pb.y1
+            for o in s.trail { v.y = std.f32.max(v.y, o.y1) }
+            v.y += gap
+        }
+        if v.a != pa { s.turned = at }
+    }
+    v.box = box_of(v.x, v.y, v.a, v.w, v.h)
+    s.trail.push(v.box)
+}
+
+/// Pantalla limpia: lo que había se desvanece donde estaba.
+fn Stage.wipe(mut s: Stage, t: f64) {
+    if !(s.shown is .Nothing) {
+        s.ghost = s.verses.clone()
+        s.ghost_cam = s.cam
+        s.ghost_at = s.clock
+        s.ghost_t = t
+        s.entered = s.clock
+    }
+    s.verses = []
+    s.leaving = []
+}
+
+fn Stage.drop(mut s: Stage, move v: Verse) {
+    v.left = .Some(s.clock)
+    s.leaving.push(v)
+}
+
+/// Pone en pantalla lo que toca en `t`. Devuelve si la cámara tiene que saltar.
+fn Stage.advance(mut s: Stage, t: f64) -> bool needs { Inks } {
+    let now: Option<u64> = .None
+    for i in 0..s.lines.len() { if s.lines[i].at <= t && s.lines[i].words.len() > 0 { now = .Some(i) } }
+    let resting = s.shown is .Quiet
+    let over = if now is .Some(i) { t > s.lines[i].clear || (resting && s.note_after == now && t >= s.note_since) } else { true }
+    if over {
+        if resting { return false }
+        let cut = s.shown is .Nothing || s.verses.len() == 0
+        if cut { s.wipe(t) }
+        let n = s.verses.len()
+        s.piece(.None, false, t)
+        let old = s.verses.clone()
+        s.verses = [old[n].clone()]
+        for i in 0..n { s.drop(old[i].clone()) }
+        s.shown = .Quiet
+        s.note_after = now
+        s.note_since = t
+        return cut
+    }
+    let i = now ?? 0
+    if s.shown == .Line(i) { return false }
+    // Los versos que falten entre el último y este, como mucho tres.
+    let missed: Vec<u64> = []
+    let linked = false
+    let j = i
+    while j > 0 {
+        j -= 1
+        if s.lines[j].words.len() == 0 { continue }
+        if s.lines[j].part != s.lines[i].part { break }
+        if s.shown == .Line(j) {
+            linked = true
+            break
+        }
+        if missed.len() == 3 { break }
+        missed.push(j)
+    }
+    let cut = false
+    let had = s.verses.len()
+    if resting && had > 0 {
+        s.piece(.Some(i), false, t)
+        let old = s.verses.clone()
+        s.verses = [old[had].clone()]
+        for k in 0..had { s.drop(old[k].clone()) }
+    } else {
+        if !(linked && had > 0) {
+            s.wipe(t)
+            cut = true
+            missed = [missed[k] for k in 0..std.num.min(missed.len(), 2)]
+        }
+        for k in 0..missed.len() { s.piece(.Some(missed[missed.len() - 1 - k]), true, t) }
+        s.piece(.Some(i), false, t)
+    }
+    let reach = std.f32.hypot(s.w, s.h) * 1.3
+    let last = s.verses.len() - 1
+    s.verses = [s.verses[k].clone() for k in 0..s.verses.len() if k == last || std.f32.hypot(s.verses[k].x - s.cam.x, s.verses[k].y - s.cam.y) <= reach + std.f32.hypot(s.verses[k].w, s.verses[k].h)]
+    s.shown = .Line(i)
+    cut
+}
+
+/// Muelle sin rebote hacia `to`. Devuelve posición y velocidad.
+pub fn spring(at: f32, speed: f32, to: f32, k: f32, dt: f32) -> (f32, f32) {
+    let d = at - to
+    let push = speed + k * d
+    let fade = std.f32.exp(-k * dt)
+    (to + (d + push * dt) * fade, (speed - k * push * dt) * fade)
+}
+
+/// Un fotograma: `pos` es el segundo de la canción y `clock` el del reloj. Devuelve si algo se mueve.
+pub fn Stage.step(mut s: Stage, pos: f64, playing: bool, clock: f64, w: f32, h: f32) -> bool needs { Inks } {
+    if w < 50.0 || h < 50.0 { return false }
+    if std.f32.abs(w - s.w) > 0.5 || std.f32.abs(h - s.h) > 0.5 {
+        s.w = w
+        s.h = h
+        s.shown = .Nothing
+        s.ghost = []
+    }
+    let dt = std.f64.min(std.f64.max(clock - s.clock, 0.0), 0.1)
+    let real = std.f64.max(clock - s.clock, 0.0)
+    s.clock = clock
+    // El reloj de la letra no retrocede por una corrección pequeña: se frena hasta que cuadra.
+    let ahead = if playing { real } else { 0.0 }
+    let aim = pos + 0.08
+    let off = aim - s.run - ahead
+    let before = s.run
+    s.run = if s.run >= 0.0 && std.f64.abs(off) < 2.5 { s.run + std.f64.max(ahead * 0.3, ahead + off * (1.0 - std.f64.exp(-5.0 * std.f64.max(ahead, 0.016)))) } else { aim }
+    let t = s.run
+    let cut = s.advance(t)
+    s.leaving = [v.clone() for v in s.leaving if clock - (v.left ?? 0.0) < 1.1]
+    if clock - s.ghost_at >= 0.3 { s.ghost = [] }
+    // Encuadra las últimas palabras cantadas, algo más cerca de la actual.
+    let all: Vec<(f32, f32, f32, f32, f32, f64)> = []
+    let first: u64 = 0
+    for v in s.verses {
+        first = all.len()
+        for x in v.words { all.push((x.cx, x.cy, x.rx, x.ry, v.a, x.at)) }
+    }
+    if all.len() == 0 { return false }
+    let k = if cut { first } else { 0 }
+    for i in k..all.len() { if t + 0.2 >= all[i].5 { k = i } }
+    let now = all[k]
+    let b = Box { x0: now.0 - now.2, y0: now.1 - now.3, x1: now.0 + now.2, y1: now.1 + now.3 }
+    for i in (if k > 8 { k - 8 } else { 0 })..k {
+        let x = all[i]
+        b = Box { x0: std.f32.min(b.x0, x.0 - x.2), y0: std.f32.min(b.y0, x.1 - x.3), x1: std.f32.max(b.x1, x.0 + x.2), y1: std.f32.max(b.y1, x.1 + x.3) }
+    }
+    let (wide, high) = if lies(now.4) { (b.y1 - b.y0, b.x1 - b.x0) } else { (b.x1 - b.x0, b.y1 - b.y0) }
+    let z = std.f32.max(0.45, std.f32.min(1.0, std.f32.min(0.7 * w / wide, 0.74 * h / high)))
+    let to = Camera { x: (b.x0 + b.x1) * 0.375 + now.0 * 0.25, y: (b.y0 + b.y1) * 0.375 + now.1 * 0.25, a: now.4, z }
+    if cut {
+        s.cam = to
+    } else {
+        let d = dt.to_f32()
+        let (x, vx) = spring(s.cam.x, s.cam.vx, to.x, 5.0, d)
+        let (y, vy) = spring(s.cam.y, s.cam.vy, to.y, 5.0, d)
+        let (a, va) = spring(s.cam.a, s.cam.va, to.a, 5.0, d)
+        let (zoom, vz) = spring(s.cam.z, s.cam.vz, to.z, 3.5, d)
+        s.cam = Camera { x, y, a, z: zoom, vx, vy, va, vz }
+    }
+    let settling = std.f32.abs(s.cam.x - to.x) + std.f32.abs(s.cam.y - to.y) > 0.3 || std.f32.abs(s.cam.a - to.a) > 0.05 || std.f32.abs(s.cam.z - to.z) > 0.001
+    cut || settling || std.f64.abs(s.run - before) > 0.0005 || s.leaving.len() > 0 || s.ghost.len() > 0 || clock - s.entered < 0.6 || clock - s.verses[0].born < 0.5
+}
+
+fn smooth(x: f64) -> f32 { std.f32.clamp(x.to_f32(), 0.0, 1.0) }
+
+fn put(v: Verse, cam: Camera, t: f64, alpha: f32, s: Stage, text: ui.Color, accent: ui.Color, mut out: [ui.engine.TriInst], from: u64) -> u64 needs { Letters } {
+    if alpha <= 0.0 { return from }
+    let at = from
+    let sway = 4.0 * std.f32.sin((t * 0.7).to_f32())
+    let turn = (sway - cam.a) * 0.017453293
+    let (c, k) = (std.f32.cos(turn), std.f32.sin(turn))
+    let whole = (sway - cam.a + v.a) * 0.017453293
+    for w in v.words {
+        if !v.still && t < w.at { continue }
+        let x = w.x - cam.x
+        let y = w.y - cam.y
+        let ink = if w.accent { accent } else { text }
+        let how = [
+            s.w / 2.0 + (x * c - y * k) * cam.z, s.h / 2.0 + (x * k + y * c) * cam.z, std.f32.cos(whole), std.f32.sin(whole), w.size * cam.z
+            ink.r, ink.g, ink.b, alpha, if v.still { 99.0 } else { (t - w.at).to_f32() }, w.step, if v.note { 0.7 } else { 0.16 }, s.w, s.h + 120.0
+        ]
+        at = Letters.put(w.font, std.bytes.of_str(w.text), how, mut out, at)
+    }
+    at
+}
+
+/// Dibuja el fotograma en triángulos. Devuelve cuántos son.
+pub fn Stage.draw(s: Stage, text: ui.Color, accent: ui.Color, mut out: [ui.engine.TriInst]) -> u64 needs { Letters } {
+    let at: u64 = 0
+    for v in s.ghost { at = put(v, s.ghost_cam, s.ghost_t, 1.0 - smooth((s.clock - s.ghost_at) / 0.3), s, text, accent, mut out, at) }
+    let enter = smooth((s.clock - s.entered - 0.3) / 0.3)
+    for v in s.leaving { at = put(v, s.cam, s.run, enter * (1.0 - smooth((s.clock - (v.left ?? 0.0)) / 1.1)), s, text, accent, mut out, at) }
+    for v in s.verses { at = put(v, s.cam, s.run, enter * (if v.still { smooth((s.clock - v.born) / 0.4) } else { 1.0 }), s, text, accent, mut out, at) }
+    at
+}

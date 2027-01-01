@@ -42,6 +42,13 @@ struct Work {
     tick: u64 = 0
     /// Sin ventana de verdad: no se cargan imágenes.
     napping: bool = false
+    /// La letra animada y de qué canción es.
+    stage: bloodify.collage.Stage = bloodify.collage.Stage {}
+    stage_key: str = ""
+    hues: Option<bloodify.tones.Hues> = .None
+    /// Lo que sabe Windows de lo que suena, y la carátula que se le está bajando.
+    told: bloodify.media.Told = bloodify.media.Told {}
+    art: i64 = -1
 }
 
 /// Color medio de una imagen RGBA, como 0xRRGGBB.
@@ -206,6 +213,7 @@ fn Work.cover(mut w: Work, mut a: bloodify.app.App, mut sh: ui.Window) -> bool n
             let path = a.albums[i].cover.clone()
             if bloodify.audio.read_cover(path, COVER_SIDE) is .Some(px) {
                 a.tints.insert(key, mean(px.view_of()))
+                if bloodify.tones.study(px.view_of(), COVER_SIDE) is .Some(h) { a.hues.insert(key, h) }
                 a.covers.insert(key, sh.upload_image(px.view_of(), COVER_SIDE, COVER_SIDE))
                 return true
             }
@@ -273,7 +281,7 @@ fn Work.player(mut w: Work, mut a: bloodify.app.App) -> bool needs { bloodify.ne
 }
 
 /// Todo lo que va y viene de Spotify. Devuelve si hay que volver a dibujar.
-fn Work.online(mut w: Work, mut a: bloodify.app.App, mut sh: ui.Window) -> bool needs { bloodify.net.Native, ui.WindowHost, std.sys.Fs, std.sys.Clock } {
+fn Work.online(mut w: Work, mut a: bloodify.app.App, mut sh: ui.Window) -> bool needs { bloodify.media.Native, bloodify.net.Native, ui.WindowHost, std.sys.Fs, std.sys.Clock } {
     let changed = false
     a.acc.now = std.sys.Clock.now()
     if a.todo.link {
@@ -315,13 +323,21 @@ fn Work.online(mut w: Work, mut a: bloodify.app.App, mut sh: ui.Window) -> bool 
     }
     for _ in 0..8u64 {
         let .Some(got) = bloodify.net.next() else { break }
+        if got.id == w.art {
+            w.art = -1
+            if got.status == 200 {
+                bloodify.media.Native.art(got.body.view_of(), 0)
+                w.told.when = 0
+            }
+            continue
+        }
         if w.loads.remove(got.id) is .Some(want) {
             if w.napping { continue }
             let (url, side) = want
             let px = got.body.view_of()
             let ok = got.status == 200 && px.len() == side.to_u64() * side.to_u64() * 4
             let image = if ok { sh.upload_image(px, side.to_u64(), side.to_u64()) } else { ui.ImageId.none() }
-            a.pics.insert(bloodify.app.pic_key(url, side), bloodify.app.Pic { image, tint: if ok { mean(px) } else { 0 } })
+            a.pics.insert(bloodify.app.pic_key(url, side), bloodify.app.Pic { image, tint: if ok { mean(px) } else { 0 }, hues: if ok && side == bloodify.app.COVER { bloodify.tones.study(px, side.to_u64()) } else { .None } })
             // Sin esperar a la siguiente revisión, para que la página se llene de golpe.
             a.acc.fresh = true
         } else {
@@ -340,7 +356,7 @@ fn Work.online(mut w: Work, mut a: bloodify.app.App, mut sh: ui.Window) -> bool 
         w.pictures(mut a, mut sh)
     }
     // La letra sigue la música de cerca; a la barra le basta un paso por segundo.
-    let step = a.acc.position() / (if a.page is .Lyrics { 250 } else { 1000 })
+    let step = a.acc.position() / (if a.page is .Lyrics && !a.dances() { 250 } else { 1000 })
     if a.remote && a.acc.player.playing && step != w.tick {
         w.tick = step
         changed = true
@@ -371,6 +387,110 @@ fn Work.pictures(mut w: Work, mut a: bloodify.app.App, mut sh: ui.Window) needs 
     }
 }
 
+/// Cuenta a Windows lo que suena y atiende sus botones. Devuelve si alguno ha cambiado algo.
+fn Work.media(mut w: Work, mut a: bloodify.app.App) -> bool needs { bloodify.media.Native, bloodify.net.Native, bloodify.audio.Native, std.sys.Clock } {
+    let pressed = false
+    loop {
+        let b = bloodify.media.Native.button()
+        if b < 0 { break }
+        let on = if a.remote { a.acc.player.playing } else { a.is_playing() }
+        if bloodify.media.press(b, on) is .Some(m) {
+            a.act(m.clone())
+            pressed = true
+        }
+    }
+    let key = bloodify.media.key_of(a)
+    if key.is_empty() {
+        if !w.told.key.is_empty() {
+            w.told = bloodify.media.Told {}
+            w.art = -1
+            bloodify.media.Native.state(0, 0, 0)
+        }
+        return pressed
+    }
+    let fresh = key != w.told.key
+    if fresh {
+        w.art = -1
+        if a.remote {
+            if a.acc.player.track is .Some(t) {
+                // Solo el artista principal, como el Spotify oficial.
+                bloodify.media.Native.song(std.bytes.of_str(t.title), std.bytes.of_str(if t.lead.is_empty() { t.artist } else { t.lead }), std.bytes.of_str(t.album))
+                if !t.cover.is_empty() { w.art = bloodify.net.send(bloodify.spotify.Http { method: "GET", url: t.cover.clone() }, 0) }
+            }
+        } else if a.now is .Some(s) {
+            bloodify.media.Native.song(std.bytes.of_str(s.title), std.bytes.of_str(if s.artist == bloodify.library.NO_ARTIST { "" } else { s.artist }), std.bytes.of_str(s.album))
+            if bloodify.audio.read_cover(s.path, 300) is .Some(px) { bloodify.media.Native.art(px.view_of(), 300) }
+        }
+    }
+    let now = std.sys.Clock.now()
+    let on = if a.remote { a.acc.player.playing } else { a.is_playing() }
+    let at = if a.remote { a.acc.position() } else { a.pos_ms }
+    if fresh || w.told.due(on, at, now) {
+        let length = if a.remote { if a.acc.player.track is .Some(t) { t.duration_ms } else { 0 } } else { a.dur_ms }
+        bloodify.media.Native.state(if on { 1 } else { 2 }, at.to_i64(), length.to_i64())
+        w.told = bloodify.media.Told { key, playing: on, at_ms: at, when: now }
+    }
+    pressed
+}
+
+/// Cambia los triángulos de la última ventana dibujada por los de ahora. Son los ya
+/// colocados (`shown`): los de origen (`decl`) no se pintan y el motor reserva su sitio al dibujar.
+fn swap_mesh(mut scene: ui.Scene<bloodify.app.Msg>, a: bloodify.app.App) -> bool {
+    let n = scene.slab.shown.tris.len()
+    if n == 0 || a.mesh_len == 0 || scene.slab.shown.tri_nodes.len() != n { return false }
+    let node = scene.slab.shown.tri_nodes[0]
+    // Solo hay triángulos de la letra. Si algún día hay otros, se rehace la ventana.
+    if scene.slab.shown.tri_nodes[n - 1] != node { return false }
+    let clip = std.simd.u32x4.to_array(scene.slab.shown.tris[0].meta)[0]
+    let alpha = std.f32.clamp(scene.slab.shown.alpha[node.to_u64()], 0.0, 1.0)
+    scene.slab.shown.tris.clear()
+    scene.slab.shown.tri_nodes.clear()
+    for i in 0..a.mesh_len {
+        scene.slab.shown.tris.push(ui.canvas.tri_styled(a.mesh[i], clip, alpha, false))
+        scene.slab.shown.tri_nodes.push(node)
+    }
+    true
+}
+
+/// Mueve la letra animada y la deja dibujada en `a.mesh`. Devuelve si hay que volver a pintar.
+fn Work.dance(mut w: Work, mut a: bloodify.app.App, vp: ui.Size, now: u64) -> bool needs { bloodify.collage.Inks, bloodify.collage.Letters } {
+    if !(a.page is .Lyrics && a.lib.collage) {
+        if a.mesh.len() > 0 {
+            a.mesh = []
+            a.mesh_len = 0
+            w.stage = bloodify.collage.Stage {}
+            w.stage_key = ""
+        }
+        return false
+    }
+    let of = if a.remote { a.acc.words_for.clone() } else if a.now is .Some(s) { "${s.id}" } else { "" }
+    let key = "${of} ${if a.remote { a.acc.words.len() } else { a.lyrics.len() }}"
+    if key != w.stage_key {
+        w.stage_key = key
+        let lines = a.words()
+        a.drawable = bloodify.collage.can_draw(lines)
+        w.stage = bloodify.collage.start(lines, now)
+    }
+    if !a.dances() { return false }
+    let hues: Option<bloodify.tones.Hues> = if a.remote {
+        if a.acc.player.track is .Some(t) && a.pics.get_cloned(t.cover) is .Some(p) { p.hues } else { .None }
+    } else if a.now is .Some(s) { a.hues.get_cloned(bloodify.app.album_key(s.artist, s.album)) } else { .None }
+    let recolor = !(hues == w.hues) || a.mesh_len == 0
+    if recolor { a.tones = if hues is .Some(h) { bloodify.tones.scheme(h) } else { bloodify.tones.PLAIN } }
+    w.hues = hues
+    let (wide, high) = bloodify.view.stage_size(a, vp)
+    let pos = if a.remote { a.acc.position() } else { a.pos_ms }
+    let playing = if a.remote { a.acc.player.playing } else { a.state is .Playing }
+    let moves = w.stage.step(pos.to_f64() / 1000.0, playing, now.to_f64() / 1000000000.0, wide, high)
+    if !moves && !recolor { return false }
+    if a.mesh.len() == 0 { a.mesh = Vec.filled(bloodify.collage.MESH, ui.engine.tri_zero()) }
+    a.mesh_len = {
+        let out: [ui.engine.TriInst] = a.mesh.items.slice_mut(0, bloodify.collage.MESH)
+        w.stage.draw(ui.Color.from_rgb(a.tones.text, 1.0), ui.Color.from_rgb(a.tones.accent, 1.0), mut out)
+    }
+    true
+}
+
 fn open_window(hidden: bool) -> ui.Window needs { ui.WindowHost, bloodify.net.Native } {
     let sh = ui.Window.open(1240.0, 780.0, "BLOODIFY", .Dark, ui.SurfaceMode.Standard { start_hidden: hidden })
     bloodify.net.Native.window_icon()
@@ -381,10 +501,12 @@ fn open_window(hidden: bool) -> ui.Window needs { ui.WindowHost, bloodify.net.Na
 
 /// Cierra la ventana y todo lo que ocupa en la tarjeta gráfica mientras nadie la mira. La música,
 /// la cola y la cuenta siguen. Devuelve si hay que volver a abrirla; si no, es que se ha cerrado.
-fn Work.nap(mut w: Work, mut a: bloodify.app.App, mut sh: ui.Window) -> bool needs { ui.WindowHost, bloodify.audio.Native, bloodify.net.Native, std.sys.Fs, std.sys.Clock } {
+fn Work.nap(mut w: Work, mut a: bloodify.app.App, mut sh: ui.Window) -> bool needs { bloodify.media.Native, ui.WindowHost, bloodify.audio.Native, bloodify.net.Native, std.sys.Fs, std.sys.Clock } {
     sh.close()
     a.pics = Map.new()
     a.covers = Map.new()
+    a.mesh = []
+    a.mesh_len = 0
     w.napping = true
     a.acc.rest(true)
     let nobody = ui.Window.headless(.Dark)
@@ -392,6 +514,7 @@ fn Work.nap(mut w: Work, mut a: bloodify.app.App, mut sh: ui.Window) -> bool nee
     while state == 0 {
         let _ = w.turn(mut a)
         let _ = w.online(mut a, mut nobody)
+        let _ = w.media(mut a)
         // Con música del equipo hay que llegar a tiempo al final de cada canción.
         state = bloodify.net.Native.nap_wait(if w.scanning { 0 } else if a.is_playing() { 100 } else { 250 })
     }
@@ -402,7 +525,7 @@ fn Work.nap(mut w: Work, mut a: bloodify.app.App, mut sh: ui.Window) -> bool nee
     state == 1
 }
 
-fn run() -> u8 needs { ui.WindowHost, bloodify.audio.Native, bloodify.net.Native, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+fn run() -> u8 needs { bloodify.media.Native, ui.WindowHost, bloodify.audio.Native, bloodify.net.Native, bloodify.collage.Inks, bloodify.collage.Letters, std.sys.Fs, std.sys.Clock, std.sys.Env } {
     let home = std.sys.Env.var("BLOODIFY_HOME") ?? "${std.sys.Env.var("USERPROFILE") ?? "."}/.bloodify"
     let _ = try std.sys.Fs.make_dir_all(home)
     let w = Work { file: "${home}/biblioteca.json", session: "${home}/sesion.bin", soloist: "${home}/soloist" }
@@ -433,19 +556,38 @@ fn run() -> u8 needs { ui.WindowHost, bloodify.audio.Native, bloodify.net.Native
     let unseen: Option<u64> = .None
     let drawn: u64 = 0
     let waking = false
+    let danced = false
+    let beat: u64 = 0
     while open {
         let changed = w.turn(mut a)
         if w.online(mut a, mut sh) { changed = true }
+        if w.media(mut a) { changed = true }
         if !w.scanning && w.cover(mut a, mut sh) { changed = true }
-        if changed { scene.invalidate() }
         let now = std.sys.Clock.now()
         let state = bloodify.net.Native.window_state()
         if state == 0 { unseen = .None } else if unseen is .None { unseen = .Some(now) }
         // Detrás de otra ventana basta con un dibujo por segundo.
         let skip = state != 0 && now < drawn + 1000000000
+        let tones = a.tones
+        // Un aviso de Windows puede despertar el bucle antes de hora: no adelanta el fotograma siguiente.
+        let early = danced && !skip && now < beat + 14000000
+        let dances = early || (!skip && w.dance(mut a, scene.vp(), now))
+        if !early { beat = now }
+        // Al parar se dibuja entera una vez, para que el origen se quede con las letras de ahora.
+        if changed || !(tones == a.tones) || (danced && !dances) { scene.invalidate() }
+        danced = dances
         let idle = skip
         if !skip {
             let kind = scene.step_host_with(a, mut sh, bloodify.view.draw)
+            // Si solo se mueve la letra no se rehace la ventana: se cambian sus triángulos.
+            if dances && !(kind is ui.engine.FrameKind.Rebuild { .. }) && !(early && kind is ui.engine.FrameKind.Idle) {
+                if swap_mesh(mut scene, a) {
+                    sh.encode(scene, .Paint)
+                    if kind is ui.engine.FrameKind.Idle { kind = .Paint }
+                } else {
+                    scene.invalidate()
+                }
+            }
             idle = kind is ui.engine.FrameKind.Idle
             if !idle {
                 drawn = now
@@ -459,9 +601,13 @@ fn run() -> u8 needs { ui.WindowHost, bloodify.audio.Native, bloodify.net.Native
         }
         // Sin nada que dibujar ni respuestas que esperar se despierta menos. La entrada no espera.
         let calm = idle && !changed && a.acc.flying.len() == 0 && w.loads.len() == 0
+        bloodify.net.Native.fine_clock(if dances { 1 } else { 0 })
+        // La letra animada va a 60 por segundo; lo demás, sin prisa.
+        let spent = (std.sys.Clock.now() - beat) / 1000000
+        let pause: u64 = if w.scanning { 0 } else if state != 0 { 100 } else if dances { if spent < 15 { 16 - spent } else { 1 } } else if calm { 40 } else { 12 }
         open = {
             let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 32)
-            sh.poll_inputs_with(if w.scanning { 0 } else if state != 0 { 100 } else if calm { 40 } else { 12 }, mut into, mut scene, mut a, outline, bloodify.view.draw) { mut s, move msg, move cmds =>
+            sh.poll_inputs_with(pause, mut into, mut scene, mut a, outline, bloodify.view.draw) { mut s, move msg, move cmds =>
                 s.act(move msg)
                 move cmds
             }
@@ -486,6 +632,7 @@ fn run() -> u8 needs { ui.WindowHost, bloodify.audio.Native, bloodify.net.Native
     }
     bloodify.net.Native.nap_end()
     bloodify.audio.Native.stop()
+    bloodify.media.Native.stop()
     bloodify.net.Native.player_stop()
     bloodify.net.Native.login_cancel()
     w.keep_partial(mut a)
@@ -495,5 +642,5 @@ fn run() -> u8 needs { ui.WindowHost, bloodify.audio.Native, bloodify.net.Native
 }
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost, bloodify.audio.Native, bloodify.net.Native, std.sys.Host } { run() }
+    provide { ui.WindowHost, bloodify.media.Native, bloodify.audio.Native, bloodify.net.Native, bloodify.collage.Letters, bloodify.collage.Inks.Real, std.sys.Host } { run() }
 }

@@ -1,6 +1,7 @@
 // La ventana vista desde Windows: su icono, si está a la vista, y el relevo que ocupa su sitio
 // mientras BLOODIFY descansa. El relevo es una ventana corriente, sin nada de la tarjeta gráfica.
 #include <windows.h>
+#include <timeapi.h>
 #include <dwmapi.h>
 #include <stdint.h>
 #include <wchar.h>
@@ -68,6 +69,14 @@ static int32_t covered(HWND mine) {
 int32_t bloodify_window_state(void) {
     HWND h = main_window();
     return !h ? 0 : IsIconic(h) ? 1 : covered(h);
+}
+
+// Windows despierta los programas cada 16 ms: con la letra animada hace falta más puntería.
+void bloodify_fine_clock(int32_t on) {
+    static bool fine;
+    if (fine == (on != 0)) return;
+    fine = on != 0;
+    if (fine) timeBeginPeriod(1); else timeEndPeriod(1);
 }
 
 static LRESULT CALLBACK nap_proc(HWND h, UINT m, WPARAM w, LPARAM l) {

@@ -2,6 +2,8 @@
 /// Las reglas de escaneo proceden de `mystify-core` (MIT, ver NOTICE.md).
 namespace bloodify.library
 
+/// Lo que se ve cuando un archivo no dice de quién es.
+pub const NO_ARTIST: str = "Artista desconocido"
 const EXTENSIONS: [str; 6] = [".mp3", ".flac", ".m4a", ".wav", ".wma", ".aac"]
 const HISTORY_LIMIT: u64 = 200
 const MAX_DEPTH: u64 = 24
@@ -38,6 +40,8 @@ pub struct Library {
     pub volume: f32 = 0.7
     pub eq_on: bool = false
     pub gains: Vec<f32> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    /// La letra se ve animada, con el estilo Collage.
+    pub collage: bool = false
 }
 
 /// Identidad estable de un archivo: no depende de mayúsculas ni del tipo de barra.
@@ -84,7 +88,7 @@ fn split_name(name: str) -> (str, str) {
         let title = base[at + 3..base.len()].trim()
         if !artist.is_empty() && !title.is_empty() { return (artist, title) }
     }
-    ("Artista desconocido", base.trim())
+    (NO_ARTIST, base.trim())
 }
 
 fn or_else(a: str, b: str) -> str { if a.is_empty() { b.clone() } else { a.clone() } }
