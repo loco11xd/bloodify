@@ -1,7 +1,7 @@
 /// BLOODIFY: reproductor para Windows de tu música local y de tu cuenta de Spotify.
 Package {
     name: "bloodify"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "bloodify.main"
     deps: [
         Dep { name: "motion", source: .Blood },
