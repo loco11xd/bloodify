@@ -1,0 +1,69 @@
+namespace bloodify.spotify
+
+const TRACK: str = "{\"uri\":\"spotify:track:1\",\"name\":\"Uno\",\"duration_ms\":61000,\"artists\":[{\"id\":\"a1\",\"name\":\"Á\"},{\"id\":\"a2\",\"name\":\"B\"}],\"album\":{\"id\":\"al\",\"name\":\"Disco\",\"images\":[{\"url\":\"https://i/640\",\"width\":640},{\"url\":\"https://i/300\",\"width\":300},{\"url\":\"https://i/64\",\"width\":64}]}}"
+
+test "las canciones guardadas se leen aunque haya huecos" {
+    let b = parse_tracks("{\"total\":70,\"items\":[{\"added_at\":\"x\",\"track\":${TRACK}},{\"track\":null},null]}", "track")?
+    assert b.total == 70 && b.items.len() == 1
+    let t = b.items[0]
+    assert t.title == "Uno" && t.artist == "Á, B" && t.artist_id == "a1" && t.duration_ms == 61000
+    assert t.cover == "https://i/300" && t.small == "https://i/64" && t.album_id == "al"
+}
+
+test "las playlists se leen con el campo nuevo y con el antiguo" {
+    let now = parse_tracks("{\"total\":1,\"items\":[{\"item\":${TRACK}}]}", "item")?
+    let old = parse_tracks("{\"total\":1,\"items\":[{\"track\":${TRACK}}]}", "item")?
+    assert now.items.len() == 1 && now.items == old.items
+    let c = parse_cards("{\"items\":[{\"id\":\"p\",\"name\":\"Mía\",\"owner\":{\"display_name\":\"Yo\"},\"images\":null,\"items\":{\"total\":9}},{\"id\":\"q\",\"name\":\"Otra\",\"tracks\":{\"total\":4},\"images\":[{\"url\":\"https://i/x\",\"width\":null}]}]}", .Playlist, "")?
+    assert c.items[0].total == 9 && c.items[0].by == "Yo" && c.items[0].cover.is_empty()
+    assert c.items[1].total == 4 && c.items[1].cover == "https://i/x" && c.items[1].small == "https://i/x"
+}
+
+test "un álbum da su carátula a cada canción" {
+    let (head, songs) = parse_album("{\"id\":\"al\",\"name\":\"Disco\",\"release_date\":\"1999-01-02\",\"total_tracks\":2,\"artists\":[{\"id\":\"a\",\"name\":\"A\"}],\"images\":[{\"url\":\"https://i/300\",\"width\":300}],\"tracks\":{\"total\":2,\"items\":[{\"uri\":\"spotify:track:1\",\"name\":\"x\"},{\"uri\":\"spotify:track:2\",\"name\":\"y\"}]}}")?
+    assert head.year == "1999" && head.by == "A" && head.uri() == "spotify:album:al"
+    assert songs.items.len() == 2 && songs.items[1].cover == "https://i/300" && songs.items[1].album == "Disco"
+}
+
+test "la búsqueda ignora los resultados nulos" {
+    let f = parse_search("{\"tracks\":{\"items\":[${TRACK}]},\"playlists\":{\"items\":[null,{\"id\":\"p\",\"name\":\"P\"}]},\"albums\":null}")?
+    assert f.tracks.len() == 1 && f.playlists.len() == 1 && f.albums.len() == 0 && f.artists.len() == 0
+}
+
+test "estado del reproductor, dispositivos y cola" {
+    let p = parse_player("{\"is_playing\":true,\"progress_ms\":5000,\"shuffle_state\":true,\"repeat_state\":\"context\",\"item\":${TRACK},\"device\":{\"id\":\"d\",\"name\":\"PC\",\"is_active\":true,\"volume_percent\":40}}")?
+    assert p.playing && p.shuffle && p.repeat == "context" && p.progress_ms == 5000
+    assert p.track is .Some(_)
+    assert p.device is .Some(d) && d.volume is .Some(40)
+    assert (parse_player("{\"is_playing\":false,\"item\":null,\"device\":null}")?).track is .None
+    assert (parse_devices("{\"devices\":[{\"id\":null,\"name\":\"x\"},{\"id\":\"d\",\"name\":\"PC\"}]}")?).len() == 1
+    assert (parse_queue("{\"queue\":[${TRACK},null]}")?).len() == 1
+    assert parse_flags("[true,false]")? == [true, false]
+}
+
+test "solo se acepta la vuelta del navegador con nuestro estado" {
+    assert code_from("code=abc&state=xyz", "xyz") is .Some("abc")
+    assert code_from("code=abc&state=otro", "xyz") is .None
+    assert code_from("code=abc", "") is .None
+    assert code_from("error=access_denied&state=xyz", "xyz") is .None
+}
+
+test "las direcciones y cuerpos van bien escapados" {
+    let u = authorize_url("https://accounts.spotify.com", "id", "reto", "st")
+    assert u.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A43821%2Fcallback")
+    assert u.contains("code_challenge_method=S256") && u.contains("scope=user-read-private%20")
+    assert search_path("a&b ñ").starts_with("/search?q=a%26b%20%C3%B1&type=")
+    assert uri_list(["a", "b\"c"]) == "{\"uris\":[\"a\",\"b\\\"c\"]}"
+    assert play_context("spotify:album:x", "spotify:track:1") == "{\"context_uri\":\"spotify:album:x\",\"offset\":{\"uri\":\"spotify:track:1\"}}"
+    assert renew("https://a", "id", "r+/").body == "grant_type=refresh_token&refresh_token=r%2B%2F&client_id=id"
+}
+
+test "identificador de aplicación y motivos de error" {
+    assert is_client_id("0123456789abcdef0123456789abcdef")
+    assert !is_client_id("0123456789ABCDEF0123456789abcdef") && !is_client_id("abc")
+    assert parse_reason("{\"error\":{\"status\":404,\"message\":\"m\",\"reason\":\"NO_ACTIVE_DEVICE\"}}") == "NO_ACTIVE_DEVICE"
+    assert parse_reason("{\"error\":\"invalid_grant\"}") == "invalid_grant"
+    assert parse_reason("<html>") == "" && parse_reason("") == ""
+    let t = parse_tokens("{\"access_token\":\"A\",\"expires_in\":3600}")?
+    assert t.access == "A" && t.refresh.is_empty()
+}

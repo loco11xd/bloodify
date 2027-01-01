@@ -1,0 +1,198 @@
+/// Qué canción suena después: contexto, cola manual, aleatorio y repetición.
+/// Las reglas proceden de `mystify-player` (MIT, ver NOTICE.md). No toca audio ni disco.
+namespace bloodify.queue
+
+/// Una canción de la cola: su identidad y la de su artista, para repartir artistas.
+@derive(Copy, Eq, Show)
+pub struct Item {
+    pub id: u64
+    pub artist: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum Repeat { Off, All, One }
+
+@derive(Copy, Eq, Show)
+pub enum Shuffle { Off, Random, Balanced }
+
+pub struct Queue {
+    pub label: str = ""
+    pub items: Vec<Item> = []
+    /// Orden de reproducción: posiciones dentro de `items`.
+    pub order: Vec<u64> = []
+    /// Posición actual dentro de `order`.
+    pub at: u64 = 0
+    /// Canciones añadidas a mano. Van siempre antes que el contexto.
+    pub manual: Vec<Item> = []
+    /// Lo que suena ahora si salió de la cola manual.
+    pub guest: Option<Item> = .None
+    pub shuffle: Shuffle = .Off
+    pub repeat: Repeat = .Off
+    pub seed: u64 = 1
+}
+
+/// Siguiente número de una secuencia xorshift. Nunca devuelve cero.
+@overflow(wrap)
+fn step(seed: u64) -> u64 {
+    let x: u64 = if seed == 0 { 0x9E3779B97F4A7C15 } else { seed }
+    x ^= x << 13
+    x ^= x >> 7
+    x ^= x << 17
+    x
+}
+
+fn swap(mut xs: Vec<u64>, a: u64, b: u64) {
+    let keep = xs[a]
+    xs[a] = xs[b]
+    xs[b] = keep
+}
+
+/// Mezcla `order[from..]` y deja quieto lo anterior.
+fn scramble(mut order: Vec<u64>, from: u64, mut seed: u64) {
+    let i = order.len()
+    while i > from + 1 {
+        i -= 1
+        seed = step(seed)
+        swap(mut order, i, from + seed % (i + 1 - from))
+    }
+}
+
+/// Reordena `order[from..]` para no repetir artista seguido mientras se pueda: elige cada vez
+/// el artista con más canciones pendientes que no sea el que acaba de sonar.
+fn spread(items: Vec<Item>, mut order: Vec<u64>, from: u64) {
+    let artists: Vec<u64> = []
+    let groups: Vec<Vec<u64>> = []
+    let slot_of: Map<u64, u64> = Map.new()
+    for p in from..order.len() {
+        let artist = items[order[p]].artist
+        let g = slot_of.get_cloned(artist) ?? groups.len()
+        if g == groups.len() {
+            slot_of.insert(artist, g)
+            artists.push(artist)
+            groups.push([])
+        }
+        groups[g].push(order[p])
+    }
+    let last: Option<u64> = if from > 0 { .Some(items[order[from - 1]].artist) } else { .None }
+    for p in from..order.len() {
+        let best: Option<u64> = .None
+        let most: u64 = 0
+        for g in 0..groups.len() {
+            let repeats = last is .Some(a) && a == artists[g]
+            if !repeats && groups[g].len() > most {
+                most = groups[g].len()
+                best = .Some(g)
+            }
+        }
+        if best is .None {
+            // Solo queda el artista que acaba de sonar.
+            for g in 0..groups.len() { if groups[g].len() > 0 { best = .Some(g) } }
+        }
+        let .Some(g) = best else { return }
+        order[p] = groups[g].pop() ?? order[p]
+        last = .Some(artists[g])
+    }
+}
+
+/// Rehace el orden con `first` (una posición de `items`) sonando ahora.
+fn Queue.arrange(mut q: Queue, first: u64) {
+    let order: Vec<u64> = [i for i in 0..q.items.len()]
+    if q.shuffle is .Off || order.len() == 0 {
+        q.at = first
+    } else {
+        swap(mut order, 0, first)
+        let seed = q.seed
+        scramble(mut order, 1, mut seed)
+        q.seed = seed
+        if q.shuffle is .Balanced { spread(q.items, mut order, 1) }
+        q.at = 0
+    }
+    q.order = order
+}
+
+/// Empieza a reproducir una lista por `start`. La cola manual se conserva.
+pub fn Queue.play(mut q: Queue, label: str, move items: Vec<Item>, start: u64) {
+    if items.len() == 0 { return }
+    let first = std.num.min(start, items.len() - 1)
+    q.label = label.clone()
+    q.items = items
+    q.guest = .None
+    q.arrange(first)
+}
+
+pub fn Queue.current(q: Queue) -> Option<Item> {
+    if q.guest is .Some(x) { return .Some(x) }
+    if q.at < q.order.len() { .Some(q.items[q.order[q.at]]) } else { .None }
+}
+
+/// Avanza. `auto` indica que la canción terminó sola: solo entonces vale repetir una.
+pub fn Queue.next(mut q: Queue, auto: bool) -> Option<Item> {
+    if auto && q.repeat is .One { return q.current() }
+    if q.manual.len() > 0 {
+        let x = q.manual[0]
+        q.manual = q.manual.slice(1, q.manual.len())
+        q.guest = .Some(x)
+        return .Some(x)
+    }
+    if q.at + 1 < q.order.len() {
+        q.guest = .None
+        q.at += 1
+        return q.current()
+    }
+    if q.repeat is .Off || q.items.len() == 0 { return .None }
+    q.guest = .None
+    q.seed = step(q.seed)
+    q.arrange(if q.shuffle is .Off { 0 } else { q.seed % q.items.len() })
+    q.current()
+}
+
+/// Retrocede. Desde una canción de la cola manual vuelve a la del contexto.
+pub fn Queue.previous(mut q: Queue) -> Option<Item> {
+    if q.guest is .Some(_) {
+        q.guest = .None
+        return q.current()
+    }
+    if q.at > 0 {
+        q.at -= 1
+        return q.current()
+    }
+    if q.repeat is .All && q.order.len() > 0 {
+        q.at = q.order.len() - 1
+        return q.current()
+    }
+    .None
+}
+
+pub fn Queue.add(mut q: Queue, x: Item) { q.manual.push(x) }
+
+pub fn Queue.drop_manual(mut q: Queue, ix: u64) {
+    q.manual = [q.manual[i] for i in 0..q.manual.len() if i != ix]
+}
+
+/// Cambia el modo aleatorio sin interrumpir lo que suena.
+pub fn Queue.set_shuffle(mut q: Queue, mode: Shuffle) {
+    q.shuffle = mode
+    if q.at < q.order.len() {
+        let playing = q.order[q.at]
+        q.arrange(playing)
+    }
+}
+
+pub fn Queue.cycle_shuffle(mut q: Queue) {
+    q.set_shuffle(match q.shuffle { .Off => .Random, .Random => .Balanced, .Balanced => .Off })
+}
+
+pub fn Queue.cycle_repeat(mut q: Queue) {
+    q.repeat = match q.repeat { .Off => .All, .All => .One, .One => .Off }
+}
+
+/// Lo que viene del contexto, sin la cola manual.
+pub fn Queue.upcoming(q: Queue, limit: u64) -> Vec<Item> {
+    let out: Vec<Item> = []
+    let p = q.at + 1
+    while p < q.order.len() && out.len() < limit {
+        out.push(q.items[q.order[p]])
+        p += 1
+    }
+    out
+}

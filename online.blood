@@ -1,0 +1,879 @@
+/// La cuenta de Spotify: qué se ha pedido, qué ha llegado y qué falta por enviar.
+/// No toca la red: `bloodify.main` envía lo que da `take` y entrega las respuestas a `receive`.
+namespace bloodify.online
+
+const SECOND: u64 = 1000000000
+const MAX_LIBRARY: u64 = 300
+/// Peticiones simultáneas a la API.
+const MAX_FLYING: u64 = 4
+const SEARCH_WAIT: u64 = 350000000
+
+@derive(Copy, Eq, Show)
+pub enum Link { Out, Browser, In }
+
+/// Nombre con el que este equipo sale en la lista de dispositivos. El mismo que en `native/player_win.c`.
+pub const DEVICE: str = "BLOODIFY"
+
+/// Estado de Soloist, el reproductor oficial de Spotify que suena en este equipo.
+@derive(Copy, Eq, Show)
+pub enum Here { Off, NoPlayer, NoKey, Starting, Unpaired, Ready, Expired, Failed }
+
+/// Si falta algo que solo puede hacer la persona.
+pub fn Here.needs_help(h: Here) -> bool { h is .NoPlayer | .NoKey | .Unpaired | .Expired | .Failed }
+
+/// Para qué era una petición.
+@derive(Eq, Show)
+pub enum Want {
+    Token
+    Me
+    Playlists(u64)
+    Albums
+    Recent
+    TopTracks
+    TopArtists
+    /// Portada de la página abierta.
+    Head(str)
+    Tracks(str, u64)
+    Discs(str, u64)
+    Search(str)
+    Player
+    Devices
+    Queue
+    LikedTotal
+    Flags(str)
+    /// Orden al reproductor. Con `true`, empieza a sonar algo y se puede reenviar a otro dispositivo.
+    Command(bool)
+    SetLike(str, bool)
+    Edited(str)
+    /// Playlist nueva a la que añadir después esta canción, si hay alguna.
+    Created(str)
+    Words(str)
+}
+
+@derive(Eq, Show)
+pub struct Order {
+    pub want: Want
+    pub http: bloodify.spotify.Http
+    pub tries: u64 = 0
+}
+
+/// De qué lista de la cuenta sale una canción.
+@derive(Copy, Eq, Show)
+pub enum List { Open, Recent, Top, Found, Queue }
+
+pub struct Account {
+    pub api: str = "https://api.spotify.com/v1"
+    pub accounts: str = "https://accounts.spotify.com"
+    pub client_id: str = ""
+    pub link: Link = .Out
+    pub access: str = ""
+    pub refresh: str = ""
+    pub verifier: str = ""
+    pub state: str = ""
+    /// Hay que guardar (o borrar) el permiso en disco.
+    pub session_changed: bool = false
+    pub expires_at: u64 = 0
+    /// Se está pidiendo un permiso nuevo.
+    pub renewing: bool = false
+    /// No enviar nada antes de este momento.
+    pub hold_until: u64 = 0
+    /// Reloj del bucle principal, en nanosegundos.
+    pub now: u64 = 0
+
+    pub me_id: str = ""
+    pub me: str = ""
+    pub photo: str = ""
+    pub playlists: Vec<bloodify.spotify.Card> = []
+    pub albums: Vec<bloodify.spotify.Card> = []
+    pub artists: Vec<bloodify.spotify.Card> = []
+    pub recent: Vec<bloodify.spotify.Track> = []
+    pub top: Vec<bloodify.spotify.Track> = []
+    pub liked_total: u64 = 0
+
+    /// Página abierta: "liked" o la URI de un álbum, artista o playlist.
+    pub place: str = ""
+    pub head: Option<bloodify.spotify.Card> = .None
+    pub tracks: Vec<bloodify.spotify.Track> = []
+    pub total: u64 = 0
+    /// Cuántas posiciones se han pedido ya; las canciones no disponibles también cuentan.
+    pub reached: u64 = 0
+    pub discs: Vec<bloodify.spotify.Card> = []
+    pub loading: bool = false
+    pub refused: bool = false
+
+    pub query: str = ""
+    pub search_at: Option<u64> = .None
+    pub found: bloodify.spotify.Found = bloodify.spotify.Found {}
+
+    pub player: bloodify.spotify.Player = bloodify.spotify.Player {}
+    pub heard_at: u64 = 0
+    pub poll_at: u64 = 0
+    /// Nadie mira la ventana: basta con preguntar de vez en cuando.
+    pub resting: bool = false
+    /// Las respuestas del reproductor pedidas antes de la última orden ya no valen.
+    pub acted_at: u64 = 0
+    pub asked_at: u64 = 0
+    pub devices: Vec<bloodify.spotify.Device> = []
+    pub queue: Vec<bloodify.spotify.Track> = []
+    pub want_queue: bool = false
+    pub liked: Map<str, bool> = Map.new()
+    /// Reproducción que espera a que haya un dispositivo.
+    pub stalled: Option<Order> = .None
+    /// No hay ninguna app de Spotify abierta donde sonar.
+    pub need_app: bool = false
+    /// Cuándo volver a buscar dispositivo para `stalled`.
+    pub stalled_at: u64 = 0
+    /// Veces que `stalled` ha esperado a que arranque el reproductor de este equipo.
+    pub waits: u64 = 0
+    pub here: Here = .Off
+    /// Identificador de este equipo como dispositivo. Vacío mientras no está listo.
+    pub own_device: str = ""
+    /// Cuándo volver a mirar si Spotify ya ve este equipo, y cuánto esperar la siguiente vez.
+    pub here_at: u64 = 0
+    pub here_wait: u64 = 0
+
+    pub words: Vec<bloodify.library.Line> = []
+    pub words_for: str = ""
+    pub words_plain: str = ""
+
+    pub outbox: Vec<Order> = []
+    pub flying: Map<i64, Order> = Map.new()
+    pub notice: str = ""
+    /// Ha llegado algo que puede traer carátulas nuevas.
+    pub fresh: bool = false
+}
+
+fn Account.ask(mut a: Account, move want: Want, path: str) {
+    a.outbox.push(Order { want, http: bloodify.spotify.Http { method: "GET", url: "${a.api}${path}" } })
+}
+
+/// Pide algo salvo que ya esté esperando turno o respuesta.
+fn Account.ask_once(mut a: Account, move want: Want, path: str) {
+    for o in a.outbox { if o.want == want { return } }
+    for k in a.flying.keys() { if a.flying.get_cloned(k) is .Some(o) && o.want == want { return } }
+    a.ask(move want, path)
+}
+
+fn Account.send(mut a: Account, move want: Want, method: str, path: str, body: str) {
+    let headers = if body.is_empty() { "" } else { "Content-Type: application/json" }
+    a.outbox.push(Order { want, http: bloodify.spotify.Http { method: method.clone(), url: "${a.api}${path}", headers, body: body.clone() } })
+}
+
+// --- Sesión ---
+
+/// Empieza a trabajar con un permiso guardado.
+pub fn Account.resume(mut a: Account, refresh: str) {
+    if refresh.is_empty() || !bloodify.spotify.is_client_id(a.client_id) { return }
+    a.refresh = refresh.clone()
+    a.link = .In
+    a.expires_at = 0
+    a.load()
+}
+
+/// El navegador ha vuelto: cambia el código por un permiso.
+pub fn Account.returned(mut a: Account, query: str) {
+    if bloodify.spotify.code_from(query, a.state) is .Some(code) {
+        a.outbox.push(Order { want: .Token, http: bloodify.spotify.trade_code(a.accounts, a.client_id, code, a.verifier) })
+        a.renewing = true
+    } else {
+        a.link = a.before_login()
+        a.notice = "Spotify no ha dado permiso. Puedes volver a intentarlo."
+    }
+    a.state = ""
+    a.verifier = ""
+}
+
+/// A qué estado se vuelve si se abandona una autorización: puede haber ya una sesión válida.
+pub fn Account.before_login(a: Account) -> Link { if a.refresh.is_empty() { .Out } else { .In } }
+
+/// Olvida la cuenta y todo lo que se había descargado de ella.
+pub fn Account.leave(mut a: Account) {
+    let keep = (a.api.clone(), a.accounts.clone(), a.client_id.clone(), a.now)
+    a = Account { api: keep.0, accounts: keep.1, client_id: keep.2, now: keep.3, session_changed: true }
+}
+
+fn Account.load(mut a: Account) {
+    a.ask(.Me, "/me")
+    a.ask(.Player, "/me/player")
+    a.reload_library()
+    a.ask(.LikedTotal, "/me/tracks?limit=1")
+    a.ask(.Recent, "/me/player/recently-played?limit=50")
+    a.ask(.TopTracks, "/me/top/tracks?limit=20&time_range=short_term")
+    a.ask(.TopArtists, "/me/top/artists?limit=20&time_range=medium_term")
+}
+
+fn Account.reload_library(mut a: Account) {
+    a.ask_once(.Playlists(0), "/me/playlists?limit=50&offset=0")
+    a.ask_once(.Albums, "/me/albums?limit=50")
+}
+
+/// Deja de mirar tan a menudo, o vuelve y se pone al día enseguida.
+pub fn Account.rest(mut a: Account, on: bool) {
+    a.resting = on
+    if !on { a.poll_at = a.now }
+}
+
+// --- Páginas ---
+
+pub fn Account.open(mut a: Account, place: str, head: Option<bloodify.spotify.Card>) {
+    a.place = place.clone()
+    a.head = head.clone()
+    a.tracks = []
+    a.discs = []
+    a.total = 0
+    a.reached = 0
+    a.loading = true
+    a.refused = false
+    if place == "liked" {
+        a.more()
+        return
+    }
+    let .Some(c) = head else { return }
+    match c.kind {
+        .Album => a.ask(.Head(place.clone()), "/albums/${c.id}")
+        .Playlist => {
+            a.ask(.Head(place.clone()), "/playlists/${c.id}?fields=id,name,owner,images,items(total),tracks(total)")
+            a.more()
+        }
+        .Artist => {
+            a.ask(.Head(place.clone()), "/artists/${c.id}")
+            a.ask(.Discs(place.clone(), 0), "/artists/${c.id}/albums?include_groups=album,single&limit=10&offset=0")
+            if !c.name.is_empty() { a.ask(.Tracks(place.clone(), 0), bloodify.spotify.artist_songs_path(c.name)) }
+        }
+    }
+}
+
+/// Pide las siguientes canciones de la página abierta.
+pub fn Account.more(mut a: Account) {
+    let at = a.reached
+    let want: Want = .Tracks(a.place.clone(), at)
+    if a.place == "liked" {
+        a.ask_once(want, "/me/tracks?limit=50&offset=${at}")
+        return
+    }
+    if a.head is .Some(c) {
+        match c.kind {
+            .Album => a.ask_once(want, "/albums/${c.id}/tracks?limit=50&offset=${at}")
+            .Playlist => a.ask_once(want, "/playlists/${c.id}/items?limit=50&offset=${at}")
+            .Artist => {}
+        }
+    }
+}
+
+pub fn Account.has_more(a: Account) -> bool {
+    if a.head is .Some(c) && c.kind is .Artist { return false }
+    a.reached < a.total
+}
+
+/// Busca cuando se deja de escribir un momento.
+pub fn Account.search(mut a: Account, query: str) {
+    a.query = query.trim().clone()
+    if a.query.is_empty() {
+        a.search_at = .None
+        a.found = bloodify.spotify.Found {}
+    } else {
+        a.search_at = .Some(a.now + SEARCH_WAIT)
+    }
+}
+
+pub fn Account.list(a: Account, which: List) -> Vec<bloodify.spotify.Track> {
+    match which {
+        .Open => a.tracks.clone()
+        .Recent => a.recent.clone()
+        .Top => a.top.clone()
+        .Found => a.found.tracks.clone()
+        .Queue => a.queue.clone()
+    }
+}
+
+// --- Reproducción ---
+
+/// Milisegundos por los que va la canción, calculados desde el último informe.
+pub fn Account.position(a: Account) -> u64 {
+    let at = a.player.progress_ms
+    let ran = if a.player.playing && a.now > a.heard_at { (a.now - a.heard_at) / 1000000 } else { 0 }
+    let end = if a.player.track is .Some(t) { t.duration_ms } else { 0 }
+    std.num.min(at + ran, end)
+}
+
+fn Account.set_position(mut a: Account, ms: u64) {
+    a.player.progress_ms = ms
+    a.heard_at = a.now
+}
+
+fn Account.command(mut a: Account, starts: bool, method: str, path: str, body: str) {
+    a.send(.Command(starts), method, path, body)
+    a.acted_at = a.now
+    a.poll_at = a.now + SECOND
+}
+
+/// Empieza a sonar donde ya sonaba o, si no hay nada activo, en este equipo.
+fn Account.start(mut a: Account, body: str) {
+    a.waits = 0
+    let path = "/me/player/play"
+    if a.player.device is .None && !a.own_device.is_empty() {
+        path.push("?")
+        bloodify.spotify.param(mut path, "device_id", a.own_device)
+    }
+    a.command(true, "PUT", path, body)
+}
+
+/// Reproduce una canción de una lista. Los álbumes, artistas y playlists siguen con su propio orden.
+pub fn Account.play_from(mut a: Account, which: List, i: u64) {
+    let list = a.list(which)
+    if i >= list.len() { return }
+    let body = {
+        if which is .Open && a.head is .Some(c) && !(c.kind is .Artist) {
+            bloodify.spotify.play_context(c.uri(), list[i].uri)
+        } else {
+            let uris: Vec<str> = [list[k].uri.clone() for k in i..std.num.min(list.len(), i + 100)]
+            bloodify.spotify.uri_list(uris)
+        }
+    }
+    a.expect(list[i].clone())
+    a.start(body)
+}
+
+pub fn Account.play_card(mut a: Account, uri: str) {
+    a.start(bloodify.spotify.play_context(uri, ""))
+}
+
+/// Muestra ya la canción pedida, sin esperar a que Spotify lo confirme.
+fn Account.expect(mut a: Account, move t: bloodify.spotify.Track) {
+    a.player.track = .Some(t)
+    a.player.playing = true
+    a.set_position(0)
+}
+
+pub fn Account.pause(mut a: Account) {
+    a.set_position(a.position())
+    a.player.playing = false
+    a.command(false, "PUT", "/me/player/pause", "")
+}
+
+pub fn Account.unpause(mut a: Account) {
+    a.set_position(a.position())
+    a.player.playing = true
+    if a.player.device is .None && !a.own_device.is_empty() && a.player.track is .Some(t) {
+        a.start(bloodify.spotify.resume_at(t.uri, a.player.progress_ms))
+    } else {
+        a.command(true, "PUT", "/me/player/play", "")
+    }
+}
+
+pub fn Account.skip(mut a: Account, forward: bool) {
+    a.command(false, "POST", if forward { "/me/player/next" } else { "/me/player/previous" }, "")
+}
+
+pub fn Account.seek(mut a: Account, ms: u64) {
+    a.set_position(ms)
+    a.replace_command("PUT", "/me/player/seek?position_ms=", "${ms}")
+}
+
+pub fn Account.volume(mut a: Account, percent: u64) {
+    if a.player.device is .Some(d) { a.player.device = .Some(bloodify.spotify.Device { volume: .Some(percent), ..d.clone() }) }
+    a.replace_command("PUT", "/me/player/volume?volume_percent=", "${percent}")
+}
+
+/// Al arrastrar una barra solo interesa el último valor: sustituye al que aún no se ha enviado.
+fn Account.replace_command(mut a: Account, method: str, path: str, value: str) {
+    let start = "${a.api}${path}"
+    let kept: Vec<Order> = [o.clone() for o in a.outbox if !o.http.url.starts_with(start)]
+    a.outbox = kept
+    a.command(false, method, "${path}${value}", "")
+}
+
+pub fn Account.shuffle(mut a: Account) {
+    a.player.shuffle = !a.player.shuffle
+    a.command(false, "PUT", "/me/player/shuffle?state=${a.player.shuffle}", "")
+}
+
+pub fn Account.repeat(mut a: Account) {
+    a.player.repeat = match a.player.repeat {
+        "context" => "track"
+        "track" => "off"
+        _ => "context"
+    }
+    a.command(false, "PUT", "/me/player/repeat?state=${a.player.repeat}", "")
+}
+
+pub fn Account.enqueue(mut a: Account, uri: str) {
+    let path = "/me/player/queue?"
+    bloodify.spotify.param(mut path, "uri", uri)
+    a.command(false, "POST", path, "")
+    a.want_queue = true
+}
+
+pub fn Account.move_to(mut a: Account, device: str) {
+    a.command(false, "PUT", "/me/player", bloodify.spotify.transfer(device))
+}
+
+pub fn Account.look_devices(mut a: Account) { a.ask_once(.Devices, "/me/player/devices") }
+
+// --- Biblioteca ---
+
+pub fn Account.is_liked(a: Account, uri: str) -> bool { a.liked.get_cloned_str(uri) ?? false }
+
+pub fn Account.like(mut a: Account, uri: str) {
+    let on = !a.is_liked(uri)
+    a.mark(uri, on)
+    let path = "/me/library?"
+    bloodify.spotify.param(mut path, "uris", uri)
+    a.send(.SetLike(uri.clone(), on), if on { "PUT" } else { "DELETE" }, path, "")
+}
+
+fn Account.mark(mut a: Account, uri: str, on: bool) {
+    let before = a.is_liked(uri)
+    a.liked.insert(uri.clone(), on)
+    if !uri.starts_with("spotify:track:") { return }
+    if on && !before { a.liked_total += 1 }
+    if !on && before && a.liked_total > 0 { a.liked_total -= 1 }
+}
+
+/// Playlists que se pueden modificar: las propias.
+pub fn Account.own(a: Account) -> Vec<bloodify.spotify.Card> {
+    [c.clone() for c in a.playlists if !a.me_id.is_empty() && c.by_id == a.me_id]
+}
+
+pub fn Account.add_to(mut a: Account, playlist: str, uri: str) {
+    a.send(.Edited(playlist.clone()), "POST", "/playlists/${playlist}/items", bloodify.spotify.uri_list([uri.clone()]))
+}
+
+pub fn Account.remove_at(mut a: Account, i: u64) {
+    if a.head is .Some(c) && c.kind is .Playlist && i < a.tracks.len() {
+        let uri = a.tracks[i].uri.clone()
+        a.send(.Edited(c.id.clone()), "DELETE", "/playlists/${c.id}/items", bloodify.spotify.removal(uri))
+    }
+}
+
+pub fn Account.create(mut a: Account, name: str, first: str) {
+    let wanted = name.trim()
+    a.send(.Created(first.clone()), "POST", "/me/playlists", bloodify.spotify.new_playlist(if wanted.is_empty() { "Playlist nueva" } else { wanted }))
+}
+
+/// Pregunta cuáles de estas canciones están guardadas, de 40 en 40.
+fn Account.check(mut a: Account, tracks: Vec<bloodify.spotify.Track>) {
+    let batch: Vec<str> = []
+    for t in tracks {
+        if t.uri.starts_with("spotify:track:") && !a.liked.contains_str(t.uri) && !batch.contains(t.uri) { batch.push(t.uri.clone()) }
+        if batch.len() == 40 { a.ask_flags(std.mem.take(mut batch)) }
+    }
+    if batch.len() > 0 { a.ask_flags(batch) }
+}
+
+fn Account.ask_flags(mut a: Account, uris: Vec<str>) {
+    let all = ""
+    for u in uris {
+        if !all.is_empty() { all.push(",") }
+        all.push(u)
+    }
+    let path = "/me/library/contains?"
+    bloodify.spotify.param(mut path, "uris", all)
+    a.ask_once(.Flags(all), path)
+}
+
+/// Busca la letra de lo que suena en lrclib.net. Solo se llama con la letra a la vista.
+pub fn Account.look_words(mut a: Account, server: str) {
+    let .Some(t) = a.player.track else { return }
+    if a.words_for == t.uri { return }
+    a.words_for = t.uri.clone()
+    a.words = []
+    a.words_plain = ""
+    let url = "${server}/api/get?"
+    bloodify.spotify.param(mut url, "artist_name", t.lead)
+    bloodify.spotify.param(mut url, "track_name", t.title)
+    bloodify.spotify.param(mut url, "album_name", t.album)
+    bloodify.spotify.param(mut url, "duration", "${t.duration_ms / 1000}")
+    a.outbox.push(Order { want: .Words(t.uri.clone()), http: bloodify.spotify.Http { method: "GET", url } })
+}
+
+// --- Ida y vuelta con el servidor ---
+
+/// Lo que toca enviar ahora, ya con el permiso puesto.
+pub fn Account.take(mut a: Account) -> Vec<Order> {
+    let out: Vec<Order> = []
+    // Mientras se autoriza en el navegador solo se cambia el código por el permiso.
+    if a.link is .Out || (a.link is .Browser && !a.renewing) { return out }
+    if a.link is .In {
+        if a.search_at is .Some(at) && a.now >= at {
+            a.search_at = .None
+            a.ask(.Search(a.query.clone()), bloodify.spotify.search_path(a.query))
+        }
+        if a.now >= a.poll_at {
+            a.poll_at = a.now + if a.resting { 60 * SECOND } else if a.player.playing { 5 * SECOND } else { 12 * SECOND }
+            a.ask_once(.Player, "/me/player")
+        }
+        if a.stalled is .Some(_) && a.now >= a.stalled_at {
+            a.stalled_at = a.now + 5 * SECOND
+            a.look_devices()
+        }
+        if a.here is .Starting | .Unpaired && a.now >= a.here_at {
+            a.here_wait = std.num.clamp(a.here_wait * 2, 2, 32)
+            a.here_at = a.now + a.here_wait * SECOND
+            a.look_devices()
+        }
+        if a.want_queue {
+            a.want_queue = false
+            a.ask_once(.Queue, "/me/player/queue")
+        }
+    }
+    if a.now < a.hold_until { return out }
+    if !a.renewing && a.now + 60 * SECOND >= a.expires_at {
+        if a.refresh.is_empty() { return out }
+        a.renewing = true
+        a.outbox.push(Order { want: .Token, http: bloodify.spotify.renew(a.accounts, a.client_id, a.refresh) })
+    }
+    let later: Vec<Order> = []
+    for o in std.mem.take(mut a.outbox) {
+        let is_token = o.want is .Token
+        let free = is_token || o.want is .Words(_)
+        if (a.renewing && !is_token && !free) || (!is_token && a.flying.len() + out.len() >= MAX_FLYING) {
+            later.push(o.clone())
+            continue
+        }
+        let go = o.clone()
+        if !free {
+            let sep = if go.http.headers.is_empty() { "" } else { "\r\n" }
+            go.http.headers = "${go.http.headers}${sep}Authorization: Bearer ${a.access}"
+        }
+        if go.want is .Player { a.asked_at = a.now }
+        out.push(go)
+    }
+    a.outbox = later
+    out
+}
+
+pub fn Account.sent(mut a: Account, id: i64, move o: Order) {
+    // El permiso no se guarda con la petición: si hay que repetirla, llevará el nuevo.
+    o.http.headers = if o.http.body.is_empty() || o.want is .Token { "" } else { "Content-Type: application/json" }
+    a.flying.insert(id, o)
+}
+
+fn is_read(w: Want) -> bool { !(w is .Command(_) | .SetLike(_, _) | .Edited(_) | .Created(_) | .Token) }
+
+/// Entrega una respuesta. Devuelve si era de esta cuenta.
+pub fn Account.receive(mut a: Account, id: i64, status: i64, wait: i64, body: str) -> bool {
+    let .Some(o) = a.flying.remove(id) else { return false }
+    if o.want is .Token {
+        a.got_token(status, body)
+        return true
+    }
+    if o.want is .Words(_) {
+        if status == 200 { a.got(o.want, body) catch { std.json.Bad { .. } => {} } }
+        return true
+    }
+    if status >= 200 && status < 300 {
+        a.got(o.want, body) catch {
+            std.json.Bad { .. } => { if is_read(o.want) { a.notice = "Spotify ha respondido algo que no se entiende." } }
+        }
+        return true
+    }
+    let why = bloodify.spotify.parse_reason(body)
+    if status == 401 && o.tries == 0 {
+        a.expires_at = 0
+        a.outbox.push(Order { tries: 1, ..o })
+        return true
+    }
+    if status == 429 && why != "QUOTA_EXCEEDED" {
+        a.hold_until = a.now + std.num.clamp(wait, 1, 3600).to_u64() * SECOND
+        if is_read(o.want) && !(o.want is .Player) {
+            a.outbox.push(o)
+        } else if !(o.want is .Player) {
+            a.undo(o.want)
+            a.notice = "Spotify pide ir más despacio. Vuelve a intentarlo en unos segundos."
+        }
+        return true
+    }
+    a.refuse(o, status, why)
+    true
+}
+
+fn Account.got_token(mut a: Account, status: i64, body: str) {
+    a.renewing = false
+    if status == 200 {
+        let t = bloodify.spotify.parse_tokens(body) catch { std.json.Bad { .. } => bloodify.spotify.Tokens { access: "" } }
+        if !t.access.is_empty() {
+            a.access = t.access.clone()
+            a.expires_at = a.now + t.seconds * SECOND
+            if !t.refresh.is_empty() && t.refresh != a.refresh {
+                a.refresh = t.refresh.clone()
+                a.session_changed = true
+            }
+            if a.link is .Browser && a.state.is_empty() {
+                a.link = .In
+                a.load()
+            }
+            return
+        }
+    }
+    if a.link is .Browser && !a.refresh.is_empty() {
+        if !a.state.is_empty() { return }
+        a.link = .In
+        a.notice = "No se ha podido completar el permiso de Spotify. Vuelve a intentarlo."
+        return
+    }
+    if status == 400 || status == 401 || a.link is .Browser {
+        let why = bloodify.spotify.parse_reason(body)
+        a.leave()
+        a.notice = if why == "invalid_client" { "Spotify no reconoce ese Client ID. Revísalo en Ajustes." } else { "La sesión de Spotify ha terminado. Vuelve a conectar tu cuenta." }
+        return
+    }
+    // Sin red o con el servidor caído: el permiso guardado sigue siendo bueno.
+    a.hold_until = a.now + 15 * SECOND
+}
+
+/// Deshace lo que se había dado por hecho antes de saber que fallaba.
+fn Account.undo(mut a: Account, w: Want) {
+    match w {
+        .SetLike(uri, on) => a.mark(uri, !on)
+        .Command(_) => a.poll_at = a.now
+        _ => {}
+    }
+}
+
+fn Account.refuse(mut a: Account, move o: Order, status: i64, why: str) {
+    if o.want is .Command(starts) && status == 404 {
+        // No hay ningún dispositivo activo: se busca uno y se repite la orden allí.
+        a.player.playing = false
+        if starts && o.tries < 3 {
+            // Un dispositivo recién abierto puede tardar un par de segundos en aceptar órdenes.
+            a.stalled_at = a.now + if o.tries == 0 { 0 } else { 2 * SECOND }
+            a.stalled = .Some(Order { tries: o.tries + 1, ..o })
+        } else {
+            a.need_app = true
+        }
+        return
+    }
+    a.undo(o.want)
+    let mine = match o.want {
+        .Head(p) | .Tracks(p, _) | .Discs(p, _) => p == a.place
+        _ => false
+    }
+    if mine { a.loading = false }
+    if o.want is .Player | .Queue | .Flags(_) { return }
+    if mine && (status == 403 || status == 404) {
+        a.refused = true
+        return
+    }
+    a.notice = if why == "PREMIUM_REQUIRED" {
+        "Spotify solo deja controlar la reproducción desde otras apps con una cuenta Premium."
+    } else if why == "QUOTA_EXCEEDED" {
+        "Tu aplicación de Spotify ha agotado sus peticiones por ahora. Espera un rato."
+    } else if status == 0 {
+        "No hay conexión con Spotify."
+    } else if status == 403 && o.want is .Command(_) {
+        "Spotify no permite hacer eso ahora mismo."
+    } else if status == 403 {
+        "Spotify no da acceso. Comprueba que tu cuenta es Premium y es la dueña del Client ID."
+    } else {
+        "Spotify ha devuelto un error (${status})."
+    }
+}
+
+fn Account.got(mut a: Account, w: Want, body: str) fails { std.json.Bad } {
+    a.fresh = true
+    match w {
+        .Token => {}
+        .Me => {
+            let (id, name, photo) = bloodify.spotify.parse_me(body)?
+            a.me_id = id
+            a.me = name
+            a.photo = photo
+        }
+        .Playlists(at) => {
+            let b = bloodify.spotify.parse_cards(body, .Playlist, "")?
+            if at == 0 { a.playlists = [] }
+            for c in b.items { a.playlists.push(c.clone()) }
+            let next = at + 50
+            if next < b.total && next < MAX_LIBRARY { a.ask(.Playlists(next), "/me/playlists?limit=50&offset=${next}") }
+        }
+        .Albums => a.albums = (bloodify.spotify.parse_cards(body, .Album, "album")?).items
+        .Recent => {
+            // La misma canción puede haber sonado varias veces.
+            let seen: Vec<bloodify.spotify.Track> = []
+            for t in (bloodify.spotify.parse_tracks(body, "track")?).items {
+                let again = false
+                for s in seen { if s.uri == t.uri { again = true } }
+                if !again { seen.push(t.clone()) }
+            }
+            a.check(seen)
+            a.recent = seen
+        }
+        .TopTracks => {
+            a.top = (bloodify.spotify.parse_tracks(body, "")?).items
+            a.check(a.top.clone())
+        }
+        .TopArtists => a.artists = (bloodify.spotify.parse_cards(body, .Artist, "")?).items
+        .Head(place) => if place == a.place { a.got_head(body)? }
+        .Tracks(place, at) => if place == a.place && at == a.reached {
+            let artist = a.head is .Some(c) && c.kind is .Artist
+            if artist {
+                a.tracks = (bloodify.spotify.parse_search(body)?).tracks
+                a.total = a.tracks.len()
+            } else {
+                let b = bloodify.spotify.parse_tracks(body, if place == "liked" { "track" } else if a.head is .Some(c) && c.kind is .Album { "" } else { "item" })?
+                for t in b.items {
+                    if place == "liked" { a.liked.insert(t.uri.clone(), true) }
+                    a.tracks.push(if a.head is .Some(c) && c.kind is .Album { bloodify.spotify.with_album(t, c) } else { t.clone() })
+                }
+                a.total = b.total
+                a.reached = at + 50
+                if place == "liked" { a.liked_total = b.total }
+            }
+            a.loading = false
+            a.check(a.tracks.clone())
+        }
+        .Discs(place, at) => if place == a.place {
+            let b = bloodify.spotify.parse_cards(body, .Album, "")?
+            for c in b.items { a.discs.push(c.clone()) }
+            a.loading = false
+            let next = at + 10
+            if next < b.total && next < 50 && a.head is .Some(c) {
+                a.ask(.Discs(place.clone(), next), "/artists/${c.id}/albums?include_groups=album,single&limit=10&offset=${next}")
+            }
+        }
+        .Search(q) => if q == a.query {
+            a.found = bloodify.spotify.parse_search(body)?
+            a.check(a.found.tracks.clone())
+        }
+        .Player => {
+            if a.asked_at < a.acted_at { return }
+            let before = if a.player.track is .Some(t) { t.uri.clone() } else { "" }
+            // 204: no hay nada activo. Se conserva la última canción, en pausa.
+            if body.is_empty() {
+                a.set_position(a.position())
+                a.player.playing = false
+                a.player.device = .None
+                return
+            }
+            let p = bloodify.spotify.parse_player(body)?
+            if p.track is .None { p.track = a.player.track.clone() }
+            a.player = p
+            a.heard_at = a.now
+            a.need_app = false
+            if a.player.track is .Some(t) && t.uri != before {
+                a.want_queue = true
+                a.check([t.clone()])
+            }
+        }
+        .Devices => {
+            a.devices = bloodify.spotify.parse_devices(body)?
+            a.find_here()
+            a.retry_stalled()
+        }
+        .Queue => a.queue = bloodify.spotify.parse_queue(body)?
+        .LikedTotal => a.liked_total = (bloodify.spotify.parse_tracks(body, "track")?).total
+        .Flags(uris) => {
+            let list = uris.split(",")
+            let flags = bloodify.spotify.parse_flags(body)?
+            for i in 0..std.num.min(list.len(), flags.len()) { a.liked.insert(list[i].clone(), flags[i]) }
+        }
+        .Command(_) => a.need_app = false
+        .SetLike(uri, _) => {
+            if a.place == "liked" && !a.loading { a.open("liked", .None) }
+            if uri.starts_with("spotify:album:") { a.ask_once(.Albums, "/me/albums?limit=50") }
+        }
+        .Edited(id) => {
+            a.ask_once(.Playlists(0), "/me/playlists?limit=50&offset=0")
+            if a.head is .Some(c) && c.kind is .Playlist && c.id == id { a.open(c.uri(), .Some(c.clone())) }
+        }
+        .Created(first) => {
+            let c = bloodify.spotify.parse_card(body, .Playlist)?
+            if c.id.is_empty() { return }
+            if first.is_empty() { a.ask_once(.Playlists(0), "/me/playlists?limit=50&offset=0") } else { a.add_to(c.id, first) }
+            a.notice = "Playlist «${c.name}» creada en Spotify."
+        }
+        .Words(uri) => if uri == a.words_for {
+            let (synced, plain) = bloodify.spotify.parse_words(body)?
+            a.words = bloodify.library.parse_lyrics(synced)
+            a.words_plain = plain
+        }
+    }
+}
+
+fn Account.got_head(mut a: Account, body: str) fails { std.json.Bad } {
+    let .Some(old) = a.head else { return }
+    if old.kind is .Album {
+        let (c, b) = bloodify.spotify.parse_album(body)?
+        if !a.liked.contains_str(c.uri()) { a.ask_flags([c.uri()]) }
+        a.head = .Some(c)
+        a.tracks = b.items
+        a.total = b.total
+        a.reached = 50
+        a.loading = false
+        a.check(a.tracks.clone())
+        return
+    }
+    let c = bloodify.spotify.parse_card(body, old.kind)?
+    if c.id.is_empty() { return }
+    // Al llegar desde el nombre de un artista aún no se sabía cómo buscar sus canciones.
+    if old.kind is .Artist && old.name.is_empty() { a.ask(.Tracks(a.place.clone(), 0), bloodify.spotify.artist_songs_path(c.name)) }
+    a.head = .Some(c)
+}
+
+/// Repite la reproducción pendiente en el dispositivo más razonable.
+fn Account.retry_stalled(mut a: Account) {
+    let .Some(o) = a.stalled.clone() else { return }
+    a.stalled = .None
+    let best: Option<str> = if a.own_device.is_empty() { .None } else { .Some(a.own_device.clone()) }
+    for d in a.devices {
+        if best is .None || (d.kind == "Computer" && a.own_device.is_empty()) { best = .Some(d.id.clone()) }
+        if d.active {
+            best = .Some(d.id.clone())
+            break
+        }
+    }
+    if best is .Some(id) {
+        let url = "${a.api}/me/player/play?"
+        bloodify.spotify.param(mut url, "device_id", id)
+        o.http.url = url
+        a.outbox.push(o)
+        a.player.playing = true
+        a.acted_at = a.now
+        a.poll_at = a.now + SECOND
+    } else if a.here is .Starting && a.waits < 10 {
+        a.waits += 1
+        a.stalled = .Some(o)
+        a.stalled_at = a.now + 2 * SECOND
+    } else {
+        a.need_app = true
+    }
+}
+
+/// Busca este equipo entre los dispositivos que Spotify acaba de dar.
+fn Account.find_here(mut a: Account) {
+    if !(a.here is .Starting | .Unpaired | .Ready) { return }
+    a.own_device = ""
+    for d in a.devices { if d.name == DEVICE { a.own_device = d.id.clone() } }
+    if !a.own_device.is_empty() {
+        a.here = .Ready
+        a.need_app = false
+    } else if a.here is .Ready {
+        a.starting()
+    }
+}
+
+/// Soloist acaba de arrancar o ha dado señales: se le busca enseguida y luego cada vez menos.
+pub fn Account.starting(mut a: Account) {
+    if !(a.here is .Unpaired) { a.here = .Starting }
+    a.here_at = a.now + SECOND
+    a.here_wait = 0
+}
+
+/// Lo que escribe Soloist y cómo termina (ver `native/player_win.c`).
+pub fn Account.heard_here(mut a: Account, line: str) {
+    if line.starts_with("salida ") {
+        a.own_device = ""
+        if !(a.here is .NoKey) { a.here = if line == "salida 10" { .Expired } else { .Failed } }
+    } else if line.starts_with("clave ") {
+        if line == "clave 0" { a.here = .Off } else { a.notice = "La clave de Soloist no se ha guardado. Vuelve a intentarlo." }
+    } else if line.contains("API key setup is incomplete") {
+        a.here = .NoKey
+    } else if line.contains("waiting for login") {
+        a.own_device = ""
+        a.here = .Unpaired
+        a.starting()
+    } else if a.here is .Starting | .Unpaired {
+        a.starting()
+    }
+}

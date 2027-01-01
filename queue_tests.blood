@@ -1,0 +1,101 @@
+namespace bloodify.queue
+
+/// `n` canciones con identidades 1..=n, repartidas entre `artists` artistas.
+fn sample(n: u64, artists: u64) -> Vec<Item> {
+    [Item { id: i + 1, artist: i % artists } for i in 0..n]
+}
+
+fn id_of(x: Option<Item>) -> u64 { if x is .Some(i) { i.id } else { 0 } }
+
+test "avanza en orden y se detiene al final" {
+    let q = Queue {}
+    q.play("Album", sample(3, 1), 1)
+    assert id_of(q.current()) == 2
+    assert id_of(q.next(true)) == 3
+    assert q.next(true) is .None
+    assert id_of(q.current()) == 3
+}
+
+test "una lista vacía no cambia nada" {
+    let q = Queue {}
+    q.play("Nada", [], 0)
+    assert q.current() is .None
+    assert q.next(false) is .None
+    assert q.previous() is .None
+}
+
+test "la cola manual va primero y luego sigue el contexto" {
+    let q = Queue {}
+    q.play("Album", sample(3, 1), 0)
+    q.add(Item { id: 80 })
+    q.add(Item { id: 90 })
+    assert id_of(q.next(true)) == 80
+    assert id_of(q.next(true)) == 90
+    assert id_of(q.next(true)) == 2
+}
+
+test "anterior desde la cola manual vuelve al contexto" {
+    let q = Queue {}
+    q.play("Album", sample(3, 1), 1)
+    q.add(Item { id: 90 })
+    let _ = q.next(false)
+    assert id_of(q.previous()) == 2
+    assert id_of(q.previous()) == 1
+    assert q.previous() is .None
+}
+
+test "repetir una solo se aplica cuando la canción termina sola" {
+    let q = Queue { repeat: .One }
+    q.play("Album", sample(3, 1), 0)
+    assert id_of(q.next(true)) == 1
+    assert id_of(q.next(false)) == 2
+}
+
+test "repetir todo vuelve al principio" {
+    let q = Queue { repeat: .All }
+    q.play("Album", sample(2, 1), 1)
+    assert id_of(q.next(true)) == 1
+    assert id_of(q.previous()) == 2
+}
+
+test "quitar de la cola manual respeta el resto" {
+    let q = Queue {}
+    q.add(Item { id: 1 })
+    q.add(Item { id: 2 })
+    q.add(Item { id: 3 })
+    q.drop_manual(1)
+    assert q.manual.len() == 2 && q.manual[0].id == 1 && q.manual[1].id == 3
+}
+
+test "el aleatorio reproduce cada canción una vez" (seed: u64, mut random: std.Tape) {
+    let n = 1 + random.pick(40)
+    let q = Queue { seed, shuffle: if random.pick(2) == 0 { .Random } else { .Balanced } }
+    let start = random.pick(n)
+    q.play("Mezcla", sample(n, 1 + random.pick(6)), start)
+    assert id_of(q.current()) == start + 1
+    let seen: Set<u64> = Set.new()
+    let _ = seen.insert(id_of(q.current()))
+    while q.next(true) is .Some(x) { assert seen.insert(x.id) }
+    assert seen.len() == n
+}
+
+test "equilibrado no repite artista si hay suficientes" (seed: u64) {
+    let q = Queue { seed, shuffle: .Balanced }
+    q.play("Mezcla", sample(20, 4), 0)
+    let last = q.items[q.order[0]].artist
+    for p in 1..q.order.len() {
+        let artist = q.items[q.order[p]].artist
+        assert artist != last
+        last = artist
+    }
+}
+
+test "activar y quitar el aleatorio no cambia lo que suena" {
+    let q = Queue { seed: 7 }
+    q.play("Album", sample(9, 3), 4)
+    q.cycle_shuffle()
+    assert id_of(q.current()) == 5
+    q.set_shuffle(.Off)
+    assert id_of(q.current()) == 5
+    assert id_of(q.next(true)) == 6
+}

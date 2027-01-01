@@ -1,0 +1,112 @@
+/// Reproducción, etiquetas y carátulas a través de `native/bloodify_win.c`.
+namespace bloodify.audio
+
+pub extern service Native {
+    fn open(path: [u8], at_ms: i64, play: u32) -> i32 = "bloodify_audio_open"
+    fn play(on: u32) = "bloodify_audio_play"
+    fn stop() = "bloodify_audio_stop"
+    fn seek(ms: i64) = "bloodify_audio_seek"
+    fn volume(v: f32) = "bloodify_audio_volume"
+    fn eq(on: u32, preamp: f32, coefficients: [f32]) = "bloodify_audio_eq"
+    fn position() -> i64 = "bloodify_audio_position"
+    fn duration() -> i64 = "bloodify_audio_duration"
+    /// Muestras por segundo de lo que suena; 0 si no hay nada abierto.
+    fn rate() -> i64 = "bloodify_audio_rate"
+    fn state() -> i32 = "bloodify_audio_state"
+    fn tags(path: [u8], mut out: [u8]) -> i64 = "bloodify_tags"
+    fn cover(path: [u8], side: u32, mut out: [u8]) -> i32 = "bloodify_cover"
+    fn pick_folder(mut out: [u8]) -> i64 = "bloodify_pick_folder"
+}
+
+@derive(Copy, Eq, Show)
+pub enum State { Idle, Playing, Paused, Ended, Failed, Loading }
+
+pub fn state() -> State needs { Native } {
+    match Native.state() {
+        1 => .Playing
+        2 => .Paused
+        3 => .Ended
+        4 => .Failed
+        5 => .Loading
+        _ => .Idle
+    }
+}
+
+/// Lo que Windows sabe de un archivo. Los campos vacíos se completan con el nombre del archivo.
+@derive(Eq, Show)
+pub struct Tags {
+    pub title: str = ""
+    pub artist: str = ""
+    pub album: str = ""
+    pub duration_ms: u64 = 0
+    pub track: u64 = 0
+    pub disc: u64 = 0
+}
+
+/// Número inicial de textos como "3" o "3/12".
+fn leading_number(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' || n > 100000 { break }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    n
+}
+
+pub fn parse_tags(text: str) -> Tags {
+    let rows = text.split("\n")
+    if rows.len() < 6 { return Tags {} }
+    Tags {
+        title: rows[0].trim()
+        artist: rows[1].trim()
+        album: rows[2].trim()
+        duration_ms: std.num.parse_u64(rows[3].trim()) ?? 0
+        track: leading_number(rows[4].trim())
+        disc: leading_number(rows[5].trim())
+    }
+}
+
+pub fn read_tags(path: str) -> Tags needs { Native } {
+    let raw: Vec<u8> = Vec.filled(8192, 0)
+    let n = {
+        let into: [u8] = raw.items.slice_mut(0, 8192)
+        Native.tags(std.bytes.of_str(path), mut into)
+    }
+    if n <= 0 { return Tags {} }
+    let text = std.text.from_utf8(raw.slice(0, n.to_u64())) ?? ""
+    parse_tags(text)
+}
+
+/// Carátula de `side` x `side` en RGBA, o nada si el archivo no tiene.
+pub fn read_cover(path: str, side: u64) -> Option<Vec<u8>> needs { Native } {
+    let bytes = side * side * 4
+    let px: Vec<u8> = Vec.filled(bytes, 0)
+    let ok = {
+        let into: [u8] = px.items.slice_mut(0, bytes)
+        Native.cover(std.bytes.of_str(path), side.to_u32(), mut into)
+    }
+    if ok == 1 { .Some(px) } else { .None }
+}
+
+test "lee las etiquetas línea a línea" {
+    let t = parse_tags("Uno\nGrupo\nDisco\n61000\n3/12\n1\n")
+    assert t == Tags { title: "Uno", artist: "Grupo", album: "Disco", duration_ms: 61000, track: 3, disc: 1 }
+}
+
+test "unas etiquetas incompletas quedan vacías" {
+    assert parse_tags("Uno\nGrupo") == Tags {}
+    assert parse_tags("\n\n\n\n\n\n") == Tags {}
+}
+
+/// Pide una carpeta al usuario. Nada si cancela.
+pub fn pick_folder() -> Option<str> needs { Native } {
+    let raw: Vec<u8> = Vec.filled(32767, 0)
+    let n = {
+        let into: [u8] = raw.items.slice_mut(0, 32767)
+        Native.pick_folder(mut into)
+    }
+    if n <= 0 { return .None }
+    let path = std.text.from_utf8(raw.slice(0, n.to_u64())) ?? ""
+    if path.is_empty() { .None } else { .Some(path) }
+}

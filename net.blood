@@ -1,0 +1,131 @@
+/// Red, inicio de sesión y cifrado a través de `native/net_win.c`.
+namespace bloodify.net
+
+const MAX_BODY: u64 = 8388608
+
+pub extern service Native {
+    fn start(method: [u8], url: [u8], headers: [u8], body: [u8], side: u32) -> i64 = "bloodify_net_start"
+    fn next(mut info: [i64]) -> i64 = "bloodify_net_next"
+    fn take(mut out: [u8]) -> i64 = "bloodify_net_take"
+    fn login_listen(port: u32) -> i32 = "bloodify_login_listen"
+    fn login_cancel() = "bloodify_login_cancel"
+    fn login_result(mut out: [u8]) -> i64 = "bloodify_login_result"
+    fn random(mut out: [u8]) -> i32 = "bloodify_random"
+    fn sha256(data: [u8], mut out: [u8]) -> i32 = "bloodify_sha256"
+    fn protect(data: [u8], mut out: [u8]) -> i64 = "bloodify_protect"
+    fn unprotect(data: [u8], mut out: [u8]) -> i64 = "bloodify_unprotect"
+    fn open_url(url: [u8]) -> i32 = "bloodify_open_url"
+    fn window_icon() = "bloodify_window_icon"
+    fn window_state() -> i32 = "bloodify_window_state"
+    fn nap_begin() -> i32 = "bloodify_nap_begin"
+    fn nap_wait(ms: u32) -> i32 = "bloodify_nap_wait"
+    fn nap_place() = "bloodify_nap_place"
+    fn nap_end() = "bloodify_nap_end"
+    fn hour() -> u32 = "bloodify_hour"
+    fn player_start(dir: [u8], volume: u32) -> i32 = "bloodify_player_start"
+    fn player_key(dir: [u8]) -> i32 = "bloodify_player_key"
+    fn player_folder(dir: [u8]) -> i32 = "bloodify_player_folder"
+    fn player_event(mut out: [u8]) -> i64 = "bloodify_player_event"
+    fn player_stop() = "bloodify_player_stop"
+}
+
+pub struct Answer {
+    pub id: i64
+    /// Código HTTP, o 0 si no hubo respuesta.
+    pub status: i64
+    pub retry_after: i64
+    pub body: Vec<u8>
+}
+
+/// Envía una petición sin esperar. Con `side` mayor que cero la respuesta es una imagen RGBA de ese lado.
+pub fn send(h: bloodify.spotify.Http, side: u32) -> i64 needs { Native } {
+    Native.start(std.bytes.of_str(h.method), std.bytes.of_str(h.url), std.bytes.of_str(h.headers), std.bytes.of_str(h.body), side)
+}
+
+/// Siguiente respuesta que haya llegado.
+pub fn next() -> Option<Answer> needs { Native } {
+    let raw: Vec<i64> = Vec.filled(3, 0)
+    let n = {
+        let info: [i64] = raw.items.slice_mut(0, 3)
+        Native.next(mut info)
+    }
+    if n < 0 { return .None }
+    let len = std.num.min(n.to_u64(), MAX_BODY)
+    let body: Vec<u8> = Vec.filled(len, 0)
+    if len > 0 {
+        let into: [u8] = body.items.slice_mut(0, len)
+        let _ = Native.take(mut into)
+    }
+    .Some(Answer { id: raw[0], status: raw[1], retry_after: raw[2], body })
+}
+
+fn url_safe(data: Vec<u8>) -> str { std.enc.base64_str(data.view_of(), .UrlNoPad) }
+
+/// Texto al azar apto para una dirección. Vacío si Windows no da azar.
+pub fn token(bytes: u64) -> str needs { Native } {
+    let raw: Vec<u8> = Vec.filled(bytes, 0)
+    let bad = {
+        let into: [u8] = raw.items.slice_mut(0, bytes)
+        Native.random(mut into)
+    }
+    if bad == 0 { url_safe(raw) } else { "" }
+}
+
+pub fn challenge(verifier: str) -> str needs { Native } {
+    let raw: Vec<u8> = Vec.filled(32, 0)
+    let bad = {
+        let into: [u8] = raw.items.slice_mut(0, 32)
+        Native.sha256(std.bytes.of_str(verifier), mut into)
+    }
+    if bad == 0 { url_safe(raw) } else { "" }
+}
+
+pub enum Login { Waiting, Failed, Back(str) }
+
+pub fn login() -> Login needs { Native } {
+    let raw: Vec<u8> = Vec.filled(4096, 0)
+    let n = {
+        let into: [u8] = raw.items.slice_mut(0, 4096)
+        Native.login_result(mut into)
+    }
+    if n == -1 { return .Waiting }
+    if n <= 0 { return .Failed }
+    .Back(std.text.from_utf8(raw.slice(0, n.to_u64())) ?? "")
+}
+
+/// Guarda el permiso de la cuenta cifrado para este usuario de Windows. Vacío borra el archivo.
+pub fn keep_session(path: str, refresh: str) -> bool needs { Native, std.sys.Fs } {
+    if refresh.is_empty() {
+        let _ = try std.sys.Fs.remove(path)
+        return true
+    }
+    let raw: Vec<u8> = Vec.filled(8192, 0)
+    let n = {
+        let into: [u8] = raw.items.slice_mut(0, 8192)
+        Native.protect(std.bytes.of_str(refresh), mut into)
+    }
+    if n <= 0 { return false }
+    let kept: Vec<u8> = [raw[i] for i in 0..n.to_u64()]
+    (try std.sys.Fs.write(path, kept)).is_ok()
+}
+
+pub fn load_session(path: str) -> str needs { Native, std.sys.Fs } {
+    let data = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => { return "" } }
+    let raw: Vec<u8> = Vec.filled(8192, 0)
+    let n = {
+        let into: [u8] = raw.items.slice_mut(0, 8192)
+        Native.unprotect(data.view_of(), mut into)
+    }
+    if n <= 0 { "" } else { std.text.from_utf8(raw.slice(0, n.to_u64())) ?? "" }
+}
+
+/// Siguiente línea que ha escrito Soloist, o aviso de que ha terminado.
+pub fn player_event() -> Option<str> needs { Native } {
+    let raw: Vec<u8> = Vec.filled(512, 0)
+    let n = {
+        let into: [u8] = raw.items.slice_mut(0, 512)
+        Native.player_event(mut into)
+    }
+    if n < 0 { return .None }
+    .Some(std.text.from_utf8(raw.slice(0, n.to_u64())) ?? "")
+}

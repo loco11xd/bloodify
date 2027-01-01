@@ -1,0 +1,334 @@
+/// Biblioteca local: canciones, favoritos, playlists e historial, guardados en un archivo JSON.
+/// Las reglas de escaneo proceden de `mystify-core` (MIT, ver NOTICE.md).
+namespace bloodify.library
+
+const EXTENSIONS: [str; 6] = [".mp3", ".flac", ".m4a", ".wav", ".wma", ".aac"]
+const HISTORY_LIMIT: u64 = 200
+const MAX_DEPTH: u64 = 24
+
+@derive(std.Json, Eq, Show)
+pub struct Song {
+    pub id: u64
+    pub path: str
+    pub title: str
+    pub artist: str
+    pub album: str
+    pub duration_ms: u64 = 0
+    pub track: u64 = 0
+    pub disc: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Playlist {
+    pub name: str
+    pub songs: Vec<u64> = []
+}
+
+/// Todo lo que se conserva entre sesiones.
+@derive(std.Json)
+pub struct Library {
+    pub folders: Vec<str> = []
+    /// Identificador de la aplicación de Spotify del usuario. No es secreto.
+    pub client_id: str = ""
+    pub songs: Vec<Song> = []
+    pub liked: Vec<u64> = []
+    pub playlists: Vec<Playlist> = []
+    /// De la más reciente a la más antigua, sin repetir.
+    pub recent: Vec<u64> = []
+    pub volume: f32 = 0.7
+    pub eq_on: bool = false
+    pub gains: Vec<f32> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+}
+
+/// Identidad estable de un archivo: no depende de mayúsculas ni del tipo de barra.
+pub fn id_of(path: str) -> u64 {
+    std.hash.xxh64(std.bytes.of_str(std.text.lower(path.replace("\\", "/"))).view_of(), 0)
+}
+
+pub fn artist_key(name: str) -> u64 {
+    std.hash.xxh64(std.bytes.of_str(std.text.lower(name)).view_of(), 1)
+}
+
+pub fn is_audio(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    for ext in EXTENSIONS { if low.ends_with(ext) { return true } }
+    false
+}
+
+/// Nombre de la última parte de una ruta.
+fn leaf(path: str) -> str {
+    let parts = path.replace("\\", "/").split("/")
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        if !parts[i].is_empty() { return parts[i].clone() }
+    }
+    ""
+}
+
+fn stem(name: str) -> str {
+    let i = name.len()
+    while i > 0 {
+        i -= 1
+        if name.byte(i) == '.' && i > 0 { return name[0..i] }
+    }
+    name.clone()
+}
+
+/// "Artista - Título" a partir del nombre del archivo.
+fn split_name(name: str) -> (str, str) {
+    let base = stem(name)
+    let at = base.find(" - ") ?? base.len()
+    if at < base.len() {
+        let artist = base[0..at].trim()
+        let title = base[at + 3..base.len()].trim()
+        if !artist.is_empty() && !title.is_empty() { return (artist, title) }
+    }
+    ("Artista desconocido", base.trim())
+}
+
+fn or_else(a: str, b: str) -> str { if a.is_empty() { b.clone() } else { a.clone() } }
+
+/// Una canción con sus etiquetas; lo que falte sale del nombre del archivo y de la carpeta.
+pub fn describe(path: str, tags: bloodify.audio.Tags) -> Song {
+    let (artist, title) = split_name(leaf(path))
+    let folder = std.path.parent(path.replace("\\", "/")) ?? ""
+    Song {
+        id: id_of(path)
+        path: path.clone()
+        title: or_else(tags.title, title)
+        artist: or_else(tags.artist, artist)
+        album: or_else(tags.album, leaf(folder))
+        duration_ms: tags.duration_ms
+        track: tags.track
+        disc: tags.disc
+    }
+}
+
+/// Archivos de audio bajo `dir`, sin seguir enlaces y saltando lo que no se pueda leer.
+pub fn collect(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let pending: Vec<(str, u64)> = [(dir.clone(), 0)]
+    while (try pending.pop()).ok() is .Some(next) {
+        let (at, depth) = next
+        let entries = std.sys.Fs.list(at) catch { std.sys.IoError { .. } => [] }
+        for e in entries {
+            let full = "${at}/${e.name}"
+            if e.kind is .Dir {
+                if !e.hidden && depth < MAX_DEPTH { pending.push((full, depth + 1)) }
+            } else if e.kind is .File && is_audio(e.name) {
+                out.push(full)
+            }
+        }
+    }
+    out
+}
+
+fn order_key(s: Song) -> str {
+    let disc = 1000 + std.num.min(s.disc, 999)
+    let track = 10000 + std.num.min(s.track, 9999)
+    "${std.text.lower(s.artist)}\n${std.text.lower(s.album)}\n${disc}${track}\n${std.text.lower(s.title)}"
+}
+
+/// Sustituye las canciones y las ordena por artista, álbum, disco y pista.
+pub fn Library.set_songs(mut l: Library, move songs: Vec<Song>) {
+    let seen: Set<u64> = Set.new()
+    let unique: Vec<Song> = []
+    for s in songs { if seen.insert(s.id) { unique.push(s.clone()) } }
+    std.sort.sort_by_key(mut unique) { s => order_key(s) }
+    l.songs = unique
+}
+
+pub fn Library.find(l: Library, id: u64) -> Option<Song> {
+    for s in l.songs { if s.id == id { return .Some(s.clone()) } }
+    .None
+}
+
+/// Las canciones de `ids` que siguen existiendo, en ese orden.
+pub fn Library.pick(l: Library, ids: Vec<u64>) -> Vec<Song> {
+    let at: Map<u64, u64> = Map.new()
+    for i in 0..l.songs.len() { at.insert(l.songs[i].id, i) }
+    let out: Vec<Song> = []
+    for id in ids { if at.get_cloned(id) is .Some(i) { out.push(l.songs[i].clone()) } }
+    out
+}
+
+/// Todas las palabras de la consulta deben aparecer en el título, el artista o el álbum.
+pub fn Library.search(l: Library, query: str) -> Vec<Song> {
+    let low = std.text.lower(query)
+    let words: Vec<str> = [w.clone() for w in low.split(" ") if !w.is_empty()]
+    let out: Vec<Song> = []
+    for s in l.songs {
+        let text = std.text.lower("${s.title}\n${s.artist}\n${s.album}")
+        let all = true
+        for w in words { if !text.contains(w) { all = false } }
+        if all { out.push(s.clone()) }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct Album {
+    pub name: str
+    pub artist: str
+    pub songs: Vec<u64>
+    /// Archivo del que sale la carátula.
+    pub cover: str
+}
+
+/// Agrupa las canciones por artista y álbum, en el orden de la biblioteca.
+pub fn Library.albums(l: Library) -> Vec<Album> {
+    let out: Vec<Album> = []
+    let at: Map<str, u64> = Map.new()
+    for s in l.songs {
+        let key = std.text.lower("${s.artist}\n${s.album}")
+        let i = at.get_cloned(key) ?? out.len()
+        if i == out.len() {
+            at.insert(key, i)
+            out.push(Album { name: s.album.clone(), artist: s.artist.clone(), songs: [], cover: s.path.clone() })
+        }
+        out[i].songs.push(s.id)
+    }
+    out
+}
+
+pub fn Library.is_liked(l: Library, id: u64) -> bool { l.liked.contains(id) }
+
+pub fn Library.toggle_like(mut l: Library, id: u64) {
+    if l.liked.contains(id) {
+        l.liked = [x for x in l.liked if x != id]
+    } else {
+        l.liked.push(id)
+    }
+}
+
+/// Apunta una reproducción y la coloca la primera del historial.
+pub fn Library.remember(mut l: Library, id: u64) {
+    let next: Vec<u64> = [id]
+    for x in l.recent { if x != id && next.len() < HISTORY_LIMIT { next.push(x) } }
+    l.recent = next
+}
+
+/// Crea una playlist con un nombre libre a partir de `wanted` y devuelve su posición.
+pub fn Library.add_playlist(mut l: Library, wanted: str) -> u64 {
+    let base = if wanted.trim().is_empty() { "Nueva playlist" } else { wanted.trim() }
+    let name = base.clone()
+    let n: u64 = 2
+    while l.has_playlist(name) {
+        name = "${base} ${n}"
+        n += 1
+    }
+    l.playlists.push(Playlist { name })
+    l.playlists.len() - 1
+}
+
+fn Library.has_playlist(l: Library, name: str) -> bool {
+    for p in l.playlists { if p.name == name { return true } }
+    false
+}
+
+/// Añade una canción a una playlist. No la duplica.
+pub fn Library.add_to(mut l: Library, playlist: u64, id: u64) {
+    if playlist < l.playlists.len() && !l.playlists[playlist].songs.contains(id) {
+        l.playlists[playlist].songs.push(id)
+    }
+}
+
+pub fn Library.remove_from(mut l: Library, playlist: u64, id: u64) {
+    if playlist < l.playlists.len() {
+        l.playlists[playlist].songs = [x for x in l.playlists[playlist].songs if x != id]
+    }
+}
+
+pub fn Library.drop_playlist(mut l: Library, playlist: u64) {
+    l.playlists = [l.playlists[i].clone() for i in 0..l.playlists.len() if i != playlist]
+}
+
+pub fn Library.add_folder(mut l: Library, path: str) {
+    for f in l.folders { if id_of(f) == id_of(path) { return } }
+    l.folders.push(path.clone())
+}
+
+/// Carga la biblioteca. Un archivo dañado se aparta para no perderlo y se empieza de cero.
+pub fn load(path: str) -> Library needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? false) { return Library {} }
+    // Un archivo ilegible o vacío falla al interpretarse y se aparta como los dañados.
+    let text = std.sys.Fs.read_text(path) ?? ""
+    std.json.decode<Library>(text) catch {
+        std.json.Bad { .. } => {
+            let _ = try std.sys.Fs.rename(path, "${path}.danado")
+            Library {}
+        }
+    }
+}
+
+pub fn Library.save(l: Library, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, std.json.encode(l))?
+}
+
+@derive(Eq, Show)
+pub struct Line {
+    pub at_ms: u64
+    pub text: str
+}
+
+/// Marca de tiempo "mm:ss.cc" en milisegundos.
+fn stamp(s: str) -> Option<u64> {
+    let parts = s.split(":")
+    if parts.len() != 2 { return .None }
+    let min = std.num.parse_u64(parts[0]) catch { _ => return .None }
+    let sec = std.num.parse_f64(parts[1]) catch { _ => return .None }
+    if min > 600 || !(sec >= 0.0) || sec >= 60.0 { return .None }
+    .Some(min * 60000 + (sec * 1000.0 + 0.5).to_u64())
+}
+
+/// Letra sincronizada en formato LRC, ordenada. Una línea puede llevar varias marcas.
+pub fn parse_lyrics(text: str) -> Vec<Line> {
+    let out: Vec<Line> = []
+    for row in text.lines() {
+        let marks: Vec<u64> = []
+        let at: u64 = 0
+        while at < row.len() && row.byte(at) == '[' {
+            let close = row.find_from("]", at) ?? 0
+            if close == 0 { break }
+            if stamp(row[at + 1..close]) is .Some(ms) { marks.push(ms) }
+            at = close + 1
+        }
+        for ms in marks { out.push(Line { at_ms: ms, text: row[at..row.len()].trim().clone() }) }
+    }
+    std.sort.sort_by_key(mut out) { l => l.at_ms }
+    out
+}
+
+/// Letra del archivo `.lrc` que acompaña a la canción, si lo hay.
+pub fn lyrics_for(path: str) -> Vec<Line> needs { std.sys.Fs } {
+    parse_lyrics(std.sys.Fs.read_text("${stem(path)}.lrc") ?? "")
+}
+
+/// Línea que toca en `ms`: la última que ya ha empezado.
+pub fn line_at(lines: Vec<Line>, ms: u64) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..lines.len() { if lines[i].at_ms <= ms { found = .Some(i) } }
+    found
+}
+
+pub struct Artist {
+    pub name: str
+    pub songs: Vec<u64> = []
+}
+
+/// Agrupa las canciones por artista, en el orden de la biblioteca.
+pub fn Library.artists(l: Library) -> Vec<Artist> {
+    let out: Vec<Artist> = []
+    let at: Map<u64, u64> = Map.new()
+    for s in l.songs {
+        let key = artist_key(s.artist)
+        let i = at.get_cloned(key) ?? out.len()
+        if i == out.len() {
+            at.insert(key, i)
+            out.push(Artist { name: s.artist.clone() })
+        }
+        out[i].songs.push(s.id)
+    }
+    out
+}

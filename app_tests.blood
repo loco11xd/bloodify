@@ -1,0 +1,217 @@
+namespace bloodify.app
+
+/// Una biblioteca con las canciones "a", "b" y "c" de un mismo álbum.
+fn demo() -> App {
+    let l = bloodify.library.Library {}
+    let songs: Vec<bloodify.library.Song> = []
+    for name in ["a", "b", "c"] {
+        let path = "C:/m/${name}.mp3"
+        songs.push(bloodify.library.Song { id: bloodify.library.id_of(path), path, title: "${name}", artist: "Grupo", album: "Disco", duration_ms: 100000 })
+    }
+    l.set_songs(songs)
+    let a = App.start(l, 3)
+    a.act(.Go(.Songs))
+    a
+}
+
+fn playing(a: App) -> str { if a.now is .Some(s) { s.title.clone() } else { "" } }
+
+test "reproducir una fila pide abrirla y la apunta en el historial" {
+    let a = demo()
+    a.act(.PlayRow(1))
+    assert playing(a) == "b" && a.todo.open && a.state is .Loading
+    assert a.lib.recent.len() == 1
+}
+
+test "al terminar pasa a la siguiente y se detiene en la última" {
+    let a = demo()
+    a.act(.PlayRow(1))
+    assert a.heard(.Ended, 0, 0)
+    assert playing(a) == "c"
+    let _ = a.heard(.Playing, 10, 100000)
+    assert a.heard(.Ended, 0, 0)
+    assert playing(a) == "c" && a.state is .Ended
+    // El motor sigue diciendo "terminada": no debe volver a contar.
+    assert !a.heard(.Ended, 0, 0)
+}
+
+test "reproducir de nuevo tras el final vuelve a abrir la canción" {
+    let a = demo()
+    a.act(.PlayRow(2))
+    let _ = a.heard(.Ended, 0, 0)
+    a.todo.open = false
+    a.act(.PlayPause)
+    assert a.todo.open && playing(a) == "c"
+}
+
+test "anterior reinicia si la canción ya ha avanzado" {
+    let a = demo()
+    a.act(.PlayRow(1))
+    let _ = a.heard(.Playing, 9000, 100000)
+    a.act(.Previous)
+    assert playing(a) == "b" && a.todo.seek is .Some(0)
+    a.act(.Previous)
+    assert playing(a) == "a"
+}
+
+test "si todo falla se detiene en lugar de saltar sin fin" {
+    let a = demo()
+    a.act(.Repeat)
+    a.act(.PlayRow(0))
+    let turns: u64 = 0
+    while a.heard(.Failed, 0, 0) { turns += 1 }
+    assert turns == MAX_FAILURES
+    assert a.state is .Failed && !a.notice.is_empty()
+}
+
+test "buscar una posición respeta los límites" {
+    let a = demo()
+    a.act(.PlayRow(0))
+    a.act(.Seek(0.5))
+    assert a.todo.seek is .None
+    let _ = a.heard(.Playing, 0, 100000)
+    a.act(.Seek(0.5))
+    assert a.todo.seek is .Some(50000)
+    a.act(.Seek(7.0))
+    assert a.todo.seek is .Some(100000)
+}
+
+test "crear una playlist mientras se añade una canción la incluye" {
+    let a = demo()
+    let id = a.rows[0].id
+    a.act(.Adding(.Some(id)))
+    a.act(.Draft("Viaje"))
+    a.act(.NewPlaylist)
+    assert a.lib.playlists.len() == 1 && a.lib.playlists[0].songs.contains(id)
+    assert a.adding is .None && a.draft.is_empty()
+    a.act(.Go(.Playlist(0)))
+    assert a.rows.len() == 1
+    a.act(.RemoveRow(id))
+    assert a.rows.len() == 0
+    a.act(.DropPlaylist(0))
+    assert a.page is .Playlists && a.lib.playlists.len() == 0
+}
+
+test "sin canciones los controles no hacen nada" {
+    let a = App.start(bloodify.library.Library {}, 1)
+    a.act(.PlayPause)
+    a.act(.Next)
+    a.act(.Previous)
+    a.act(.PlayAll)
+    a.act(.Seek(0.3))
+    assert a.now is .None && !a.todo.open && a.todo.seek is .None
+}
+
+test "el reloj escribe dos cifras en los segundos" {
+    assert clock(0) == "0:00"
+    assert clock(187999) == "3:07"
+    assert clock(3600000) == "60:00"
+}
+
+test "el álbum abierto se conserva aunque cambie de posición" {
+    let a = demo()
+    a.act(.Go(.Album(0)))
+    let songs = a.lib.songs.clone()
+    songs.push(bloodify.library.Song { id: 7, path: "C:/m/z.mp3", title: "z", artist: "Aaa", album: "Otro", duration_ms: 1 })
+    a.lib.set_songs(songs)
+    a.reload()
+    assert a.albums.len() == 2 && a.title() == "Disco" && a.rows.len() == 3
+    let none: Vec<bloodify.library.Song> = []
+    a.lib.set_songs(none)
+    a.reload()
+    assert a.page is .Albums
+}
+
+test "un artista reúne sus canciones aunque cambien las mayúsculas" {
+    let a = demo()
+    let songs = a.lib.songs.clone()
+    songs.push(bloodify.library.Song { id: 7, path: "C:/m/z.mp3", title: "z", artist: "GRUPO", album: "Otro", duration_ms: 1 })
+    songs.push(bloodify.library.Song { id: 8, path: "C:/m/y.mp3", title: "y", artist: "Aaa", album: "Otro", duration_ms: 1 })
+    a.act(.Go(.Artist(0)))
+    a.lib.set_songs(songs)
+    a.reload()
+    assert a.artists.len() == 2 && a.rows.len() == 4
+}
+
+/// La biblioteca de prueba con una cuenta de Spotify conectada.
+fn linked_demo() -> App {
+    let a = demo()
+    a.acc.link = .In
+    a.acc.found.tracks = [bloodify.spotify.Track { uri: "spotify:track:1", title: "Uno", duration_ms: 60000 }]
+    a
+}
+
+fn last_url(a: App) -> str { if a.acc.outbox.len() > 0 { a.acc.outbox[a.acc.outbox.len() - 1].http.url.clone() } else { "" } }
+
+test "poner algo de Spotify pausa lo local y al revés" {
+    let a = linked_demo()
+    a.act(.PlayRow(0))
+    let _ = a.heard(.Playing, 10, 100000)
+    a.act(.PlayTrack(.Found, 0))
+    assert a.remote && a.state is .Paused && a.todo.play is .Some(false)
+    a.act(.PlayRow(1))
+    assert !a.remote && !a.acc.player.playing && a.todo.open
+    assert last_url(a).ends_with("/me/player/pause")
+}
+
+test "los controles actúan sobre lo que suena" {
+    let a = linked_demo()
+    a.act(.PlayTrack(.Found, 0))
+    let before = a.lib.volume
+    a.act(.Volume(0.4))
+    assert a.lib.volume == before && last_url(a).ends_with("volume_percent=40")
+    a.act(.Seek(0.5))
+    assert last_url(a).ends_with("position_ms=30000")
+    a.act(.Next)
+    assert last_url(a).ends_with("/me/player/next") && a.now is .None
+}
+
+test "atrás y adelante recorren las páginas visitadas" {
+    let a = linked_demo()
+    a.act(.OpenLiked)
+    a.act(.Query("b"))
+    a.act(.Query("ba"))
+    a.act(.Back)
+    assert a.page is .Online && a.acc.place == "liked"
+    a.act(.Back)
+    assert a.page is .Songs
+    a.act(.Forward)
+    a.act(.Forward)
+    assert a.page is .Search && a.query == "ba"
+    a.act(.Forward)
+    assert a.page is .Search
+}
+
+test "si Spotify ya sonaba, los controles lo siguen salvo que suene algo aquí" {
+    let a = linked_demo()
+    a.acc.player.playing = true
+    a.sync()
+    assert a.remote
+    a.remote = false
+    a.state = .Playing
+    a.sync()
+    assert !a.remote
+}
+
+test "conectar exige un Client ID completo y desconectar vuelve al inicio" {
+    let a = demo()
+    a.act(.ClientId("  0123456789ABCDEF  "))
+    a.act(.Link)
+    assert !a.todo.link && !a.notice.is_empty()
+    a.act(.ClientId(" 0123456789ABCDEF0123456789abcdef "))
+    a.act(.Link)
+    assert a.todo.link && a.lib.client_id == "0123456789abcdef0123456789abcdef"
+    let b = linked_demo()
+    b.act(.OpenLiked)
+    b.act(.Unlink)
+    assert b.page is .Home && b.todo.unlink && b.acc.link is .Out && b.past.len() == 0
+}
+
+test "las carátulas de la página se piden antes que las de la lista lateral" {
+    let a = App.start(bloodify.library.Library {}, 0)
+    a.page = .Home
+    a.acc.recent = [bloodify.spotify.Track { uri: "spotify:track:1", title: "x", cover: "grande", small: "peque" }]
+    a.acc.playlists = [bloodify.spotify.Card { kind: .Playlist, id: "p", name: "p", small: "lateral", cover: "portada" }]
+    let urls: Vec<str> = [x.0.clone() for x in a.wanted(10)]
+    assert (urls.index_of("grande") ?? 99) < (urls.index_of("lateral") ?? 0)
+}

@@ -1,0 +1,298 @@
+namespace bloodify.online
+
+const ID: str = "0123456789abcdef0123456789abcdef"
+const SONG: str = "{\"uri\":\"spotify:track:1\",\"name\":\"Uno\",\"duration_ms\":60000,\"artists\":[{\"id\":\"a1\",\"name\":\"A\"}]}"
+
+/// Cuenta ya conectada y con los envíos iniciales retirados.
+fn linked() -> Account {
+    let a = Account { client_id: ID, now: 1000 * SECOND }
+    a.link = .In
+    a.access = "viejo"
+    a.refresh = "R"
+    a.expires_at = a.now + 3000 * SECOND
+    a.poll_at = a.now + 1000 * SECOND
+    a
+}
+
+/// Envía lo pendiente numerándolo desde `from` y devuelve las direcciones.
+fn flush(mut a: Account, from: i64) -> Vec<str> {
+    let urls: Vec<str> = []
+    let id = from
+    for o in a.take() {
+        urls.push("${o.http.method} ${o.http.url}")
+        a.sent(id, o.clone())
+        id += 1
+    }
+    urls
+}
+
+test "entrar cambia el código por permisos y carga la biblioteca" {
+    let a = Account { client_id: ID, link: .Browser, state: "s", verifier: "v", now: SECOND }
+    a.returned("code=c&state=s")
+    assert flush(mut a, 1) == ["POST https://accounts.spotify.com/api/token"]
+    assert a.receive(1, 200, 0, "{\"access_token\":\"A\",\"refresh_token\":\"R\",\"expires_in\":3600}")
+    assert a.link is .In && a.session_changed && a.refresh == "R"
+    let go = a.take()
+    assert go.len() == MAX_FLYING && go[0].http.url == "https://api.spotify.com/v1/me"
+    assert go[0].http.headers == "Authorization: Bearer A"
+}
+
+test "una vuelta con otro estado no conecta la cuenta" {
+    let a = Account { client_id: ID, link: .Browser, state: "s", verifier: "v" }
+    a.returned("code=c&state=otro")
+    assert a.link is .Out && a.outbox.len() == 0 && !a.notice.is_empty()
+}
+
+test "un permiso caducado se renueva una vez y la petición se repite" {
+    let a = linked()
+    a.ask(.Me, "/me")
+    assert flush(mut a, 1).len() == 1
+    let _ = a.receive(1, 401, 0, "")
+    assert flush(mut a, 2) == ["POST https://accounts.spotify.com/api/token"]
+    let _ = a.receive(2, 200, 0, "{\"access_token\":\"nuevo\",\"expires_in\":3600}")
+    assert a.refresh == "R" && !a.session_changed
+    let go = a.take()
+    assert go.len() == 1 && go[0].http.headers == "Authorization: Bearer nuevo"
+    a.sent(3, go[0].clone())
+    let _ = a.receive(3, 401, 0, "")
+    assert a.take().len() == 0 && !a.notice.is_empty()
+}
+
+test "sin red no se cierra la sesión y con permiso revocado sí" {
+    let a = linked()
+    a.expires_at = 0
+    let _ = flush(mut a, 1)
+    let _ = a.receive(1, 0, 0, "")
+    assert a.link is .In && a.take().len() == 0
+    a.now += 16 * SECOND
+    assert flush(mut a, 2).len() == 1
+    let _ = a.receive(2, 400, 0, "{\"error\":\"invalid_grant\"}")
+    assert a.link is .Out && a.refresh.is_empty() && a.session_changed && a.client_id == ID
+}
+
+test "el límite de peticiones hace esperar lo que dice Spotify" {
+    let a = linked()
+    a.ask(.Me, "/me")
+    let _ = flush(mut a, 1)
+    let _ = a.receive(1, 429, 7, "{}")
+    a.now += 6 * SECOND
+    assert a.take().len() == 0
+    a.now += 2 * SECOND
+    assert a.take().len() == 1
+    let b = linked()
+    b.ask(.Me, "/me")
+    let _ = flush(mut b, 1)
+    let _ = b.receive(1, 429, 7, "{\"error\":{\"reason\":\"QUOTA_EXCEEDED\"}}")
+    b.now += 60 * SECOND
+    assert b.take().len() == 0 && !b.notice.is_empty()
+}
+
+test "reproducir sin dispositivo activo lo reenvía al ordenador" {
+    let a = linked()
+    a.play_card("spotify:album:x")
+    let _ = flush(mut a, 1)
+    let _ = a.receive(1, 404, 0, "{\"error\":{\"reason\":\"NO_ACTIVE_DEVICE\"}}")
+    assert flush(mut a, 2) == ["GET https://api.spotify.com/v1/me/player/devices"]
+    let _ = a.receive(2, 200, 0, "{\"devices\":[{\"id\":\"m\",\"name\":\"Móvil\",\"type\":\"Smartphone\"},{\"id\":\"p\",\"name\":\"PC\",\"type\":\"Computer\"}]}")
+    let go = a.take()
+    assert go.len() == 1 && go[0].http.url == "https://api.spotify.com/v1/me/player/play?device_id=p"
+    assert go[0].http.body == "{\"context_uri\":\"spotify:album:x\"}"
+    assert !a.need_app
+}
+
+test "sin ninguna app de Spotify se avisa y no se insiste" {
+    let a = linked()
+    a.play_card("spotify:album:x")
+    let _ = flush(mut a, 1)
+    let _ = a.receive(1, 404, 0, "")
+    let _ = flush(mut a, 2)
+    let _ = a.receive(2, 200, 0, "{\"devices\":[]}")
+    assert a.need_app && a.take().len() == 0
+}
+
+test "sin Premium se explica" {
+    let a = linked()
+    a.skip(true)
+    let _ = flush(mut a, 1)
+    let _ = a.receive(1, 403, 0, "{\"error\":{\"reason\":\"PREMIUM_REQUIRED\"}}")
+    assert a.notice.contains("Premium")
+}
+
+test "guardar una canción se ve al momento y se deshace si falla" {
+    let a = linked()
+    a.like("spotify:track:1")
+    assert a.is_liked("spotify:track:1") && a.liked_total == 1
+    assert flush(mut a, 1) == ["PUT https://api.spotify.com/v1/me/library?uris=spotify%3Atrack%3A1"]
+    let _ = a.receive(1, 0, 0, "")
+    assert !a.is_liked("spotify:track:1") && a.liked_total == 0
+}
+
+test "la respuesta de una página que ya se dejó no se mezcla con la actual" {
+    let a = linked()
+    a.open("spotify:playlist:p", .Some(bloodify.spotify.Card { kind: .Playlist, id: "p", name: "P" }))
+    let _ = flush(mut a, 1)
+    a.open("liked", .None)
+    let _ = a.receive(2, 200, 0, "{\"total\":1,\"items\":[{\"item\":${SONG}}]}")
+    assert a.tracks.len() == 0 && a.loading
+    let _ = flush(mut a, 10)
+    let _ = a.receive(10, 200, 0, "{\"total\":120,\"items\":[{\"track\":${SONG}},{\"track\":null}]}")
+    assert a.tracks.len() == 1 && a.has_more() && a.liked_total == 120 && !a.loading
+    a.more()
+    a.more()
+    assert flush(mut a, 20) == ["GET https://api.spotify.com/v1/me/tracks?limit=50&offset=50"]
+}
+
+test "una playlist que Spotify no comparte lo dice en su página" {
+    let a = linked()
+    a.open("spotify:playlist:p", .Some(bloodify.spotify.Card { kind: .Playlist, id: "p", name: "P" }))
+    let _ = flush(mut a, 1)
+    let _ = a.receive(2, 404, 0, "")
+    assert a.refused && !a.loading && a.notice.is_empty()
+}
+
+test "la búsqueda espera a que se deje de escribir" {
+    let a = linked()
+    a.search("ab")
+    assert a.take().len() == 0
+    a.search("abc ")
+    a.now += SEARCH_WAIT
+    let go = a.take()
+    assert go.len() == 1 && go[0].want == .Search("abc")
+}
+
+test "la posición avanza sola y no pasa del final" {
+    let a = linked()
+    a.poll_at = a.now
+    let _ = flush(mut a, 1)
+    let _ = a.receive(1, 200, 0, "{\"is_playing\":true,\"progress_ms\":50000,\"item\":${SONG},\"device\":{\"id\":\"d\",\"name\":\"PC\",\"is_active\":true}}")
+    a.now += 3 * SECOND
+    assert a.position() == 53000
+    a.now += 90 * SECOND
+    assert a.position() == 60000
+}
+
+test "un informe anterior a la última orden no deshace lo que se ve" {
+    let a = linked()
+    a.player.track = .Some(bloodify.spotify.Track { uri: "spotify:track:1", title: "Uno", duration_ms: 60000 })
+    a.player.playing = true
+    a.poll_at = a.now
+    let _ = flush(mut a, 1)
+    a.now += 1000
+    a.pause()
+    let _ = a.receive(1, 200, 0, "{\"is_playing\":true,\"progress_ms\":9,\"item\":${SONG}}")
+    assert !a.player.playing
+}
+
+test "al arrastrar el volumen solo se envía el último valor" {
+    let a = linked()
+    for i in 0..5u64 { a.volume(i * 10) }
+    assert flush(mut a, 1) == ["PUT https://api.spotify.com/v1/me/player/volume?volume_percent=40"]
+}
+
+test "reproducir desde una playlist mantiene su contexto y desde una búsqueda manda la lista" {
+    let a = linked()
+    let t = bloodify.spotify.Track { uri: "spotify:track:1", title: "Uno" }
+    a.head = .Some(bloodify.spotify.Card { kind: .Playlist, id: "p", name: "P" })
+    a.tracks = [t.clone()]
+    a.found.tracks = [t.clone(), bloodify.spotify.Track { uri: "spotify:track:2", title: "Dos" }]
+    a.play_from(.Open, 0)
+    assert a.outbox[0].http.body.contains("\"context_uri\":\"spotify:playlist:p\"")
+    a.play_from(.Found, 1)
+    assert a.outbox[1].http.body == "{\"uris\":[\"spotify:track:2\"]}"
+    a.play_from(.Found, 9)
+    assert a.outbox.len() == 2
+}
+
+test "guardar un álbum no cuenta como canción y al abrirlo se consulta si ya estaba" {
+    let a = linked()
+    a.like("spotify:album:x")
+    assert a.is_liked("spotify:album:x") && a.liked_total == 0
+    let _ = flush(mut a, 1)
+    a.open("spotify:album:y", .Some(bloodify.spotify.Card { kind: .Album, id: "y", name: "Y" }))
+    let _ = flush(mut a, 5)
+    let _ = a.receive(5, 200, 0, "{\"id\":\"y\",\"name\":\"Y\",\"tracks\":{\"total\":1,\"items\":[${SONG}]}}")
+    assert a.tracks.len() == 1 && a.tracks[0].album == "Y"
+    assert flush(mut a, 9).contains("GET https://api.spotify.com/v1/me/library/contains?uris=spotify%3Aalbum%3Ay")
+}
+
+const AQUI: str = "{\"devices\":[{\"id\":\"mv\",\"name\":\"Móvil\",\"type\":\"Smartphone\",\"is_active\":false},{\"id\":\"so\",\"name\":\"BLOODIFY\",\"type\":\"Speaker\",\"is_active\":false}]}"
+
+/// Responde a la petición de dispositivos que haya entre las que se envían ahora.
+fn devices_say(mut a: Account, from: i64, body: str) {
+    let sent = flush(mut a, from)
+    for i in 0..sent.len() { if sent[i].contains("/devices") { let _ = a.receive(from + i.to_i64(), 200, 0, body) } }
+}
+
+test "este equipo se reconoce por su nombre y es donde suena si no hay nada activo" {
+    let a = linked()
+    a.starting()
+    a.now += 2 * SECOND
+    devices_say(mut a, 1, AQUI)
+    assert a.here is .Ready && a.own_device == "so"
+    a.play_card("spotify:album:x")
+    assert flush(mut a, 20).contains("PUT https://api.spotify.com/v1/me/player/play?device_id=so")
+}
+
+test "sin emparejar se avisa, y al emparejar queda listo" {
+    let a = linked()
+    a.starting()
+    a.heard_here("2026-12-31 20:25:46.598: waiting for login — connect to \"BLOODIFY\" from your Spotify app")
+    assert a.here is .Unpaired && a.here.needs_help()
+    a.heard_here("2026-12-31 20:25:46.599: running")
+    assert a.here is .Unpaired
+    a.now += 2 * SECOND
+    devices_say(mut a, 1, "{\"devices\":[]}")
+    assert a.here is .Unpaired
+    a.now += 3 * SECOND
+    devices_say(mut a, 10, AQUI)
+    assert a.here is .Ready
+}
+
+test "lo que se pide mientras arranca espera, pero no siempre" {
+    let a = linked()
+    a.here = .Starting
+    a.stalled = .Some(Order { want: .Command(true), http: bloodify.spotify.Http { method: "PUT", url: "x" } })
+    a.retry_stalled()
+    assert !(a.stalled is .None) && !a.need_app
+    for _ in 0..10u64 { a.retry_stalled() }
+    assert a.need_app && a.stalled is .None
+}
+
+test "caducado, cerrado por error y clave nueva se distinguen" {
+    let a = linked()
+    a.starting()
+    a.heard_here("Error: API key setup is incomplete. Run soloist setup-api-key with the same --data-dir, or supply --api-key.")
+    a.heard_here("salida 1")
+    assert a.here is .NoKey
+    a.here = .Ready
+    a.heard_here("salida 10")
+    assert a.here is .Expired
+    a.here = .Ready
+    a.heard_here("salida 3221225477")
+    assert a.here is .Failed
+    a.heard_here("clave 1")
+    assert a.here is .Failed && !a.notice.is_empty()
+    a.heard_here("clave 0")
+    assert a.here is .Off
+}
+
+test "abandonar una autorización nueva no cierra la sesión que ya había" {
+    let a = linked()
+    a.link = .Browser
+    a.state = "abc"
+    a.returned("error=access_denied&state=abc")
+    assert a.link is .In && a.refresh == "R"
+}
+
+test "mientras nadie mira se pregunta una vez por minuto, y al volver enseguida" {
+    let a = linked()
+    a.player.playing = true
+    a.poll_at = a.now
+    a.rest(true)
+    assert flush(mut a, 1).contains("GET https://api.spotify.com/v1/me/player")
+    let _ = a.receive(1, 204, 0, "")
+    a.now += 30 * SECOND
+    assert flush(mut a, 2).len() == 0
+    a.rest(false)
+    assert flush(mut a, 3).contains("GET https://api.spotify.com/v1/me/player")
+}

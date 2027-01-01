@@ -1,0 +1,160 @@
+/// Colores, medidas y piezas de la interfaz. Proceden de `ui_kit.rs` y `model.rs` de Mystify
+/// (MIT, ver NOTICE.md).
+namespace bloodify.kit
+
+const ICONS: u8 = 16
+
+pub const PLAY: str = "\u{F5B0}"
+pub const PAUSE: str = "\u{F8AE}"
+pub const PREV: str = "\u{E892}"
+pub const NEXT: str = "\u{E893}"
+pub const SHUFFLE: str = "\u{E8B1}"
+pub const REPEAT: str = "\u{E8EE}"
+pub const REPEAT_ONE: str = "\u{E8ED}"
+pub const HEART: str = "\u{EB51}"
+pub const HEART_FULL: str = "\u{EB52}"
+pub const ADD: str = "\u{E710}"
+pub const QUEUE: str = "\u{E90B}"
+pub const LYRICS: str = "\u{E720}"
+pub const VOLUME: str = "\u{E767}"
+pub const NOTE: str = "\u{E8D6}"
+pub const CLOSE: str = "\u{E711}"
+pub const TRASH: str = "\u{E74D}"
+pub const HOME: str = "\u{E80F}"
+pub const RECENT: str = "\u{E823}"
+pub const FOLDER: str = "\u{E8B7}"
+pub const BACK: str = "\u{E76B}"
+pub const FORWARD: str = "\u{E76C}"
+pub const GEAR: str = "\u{E713}"
+pub const SEARCH: str = "\u{E721}"
+pub const PERSON: str = "\u{E77B}"
+pub const DEVICES: str = "\u{E7F5}"
+pub const LIST: str = "\u{E8FD}"
+
+pub fn white() -> ui.Color { ui.Color.from_rgb(0xFAF9FF, 1.0) }
+pub fn muted() -> ui.Color { ui.Color.from_rgb(0xB9B7CB, 1.0) }
+pub fn faint() -> ui.Color { ui.Color.from_rgb(0x9896AF, 1.0) }
+pub fn accent() -> ui.Color { ui.Color.from_rgb(0xC0ADFF, 1.0) }
+pub fn ink() -> ui.Color { ui.Color.from_rgb(0x1B1033, 1.0) }
+pub fn pink() -> ui.Color { ui.Color.from_rgb(0xFF83AC, 1.0) }
+/// Blanco translúcido: las superficies del estilo de cristal. Mystify mezcla en sRGB y Blood en
+/// lineal, así que la opacidad se ajusta para que sobre el fondo oscuro se vea igual.
+pub fn tone(alpha: f32) -> ui.Color {
+    let s = 0.1 + 0.9 * std.f32.clamp(alpha, 0.0, 1.0)
+    ui.Color.from_rgb(0xFFFFFF, std.f32.clamp((std.f32.pow(s, 2.2) - 0.0063) / 0.9937, 0.0, 1.0))
+}
+pub fn bg_top() -> ui.Color { ui.Color.from_rgb(0x211C38, 1.0) }
+pub fn bg_bottom() -> ui.Color { ui.Color.from_rgb(0x090911, 1.0) }
+
+pub fn line(size: f32, face: u8, color: ui.Color) -> ui.Style {
+    // Con el alto de línea propio de Windows, la "g" y la "p" salen recortadas.
+    let font = ui.Font { line_height: size * 1.5, trim_line_height: false, ..ui.Font.sized(size, face) }
+    ui.Style { font, color: .Some(color) }
+}
+
+/// Texto de una sola línea que ocupa el ancho disponible y se recorta.
+pub fn one_line(mut v: ui.View<bloodify.app.Msg>, key: str, s: str, size: f32, face: u8, color: ui.Color) {
+    let clip = v.style(ui.Style { clip_children: true })
+    let st = v.style(line(size, face, color))
+    v.col(key, ui.Box { h: .Fixed { pt: size * 1.5 }, style: clip }) { mut v =>
+        v.text_box("t", s, .Fill, .Hug, st)
+    }
+}
+
+pub fn icon(mut v: ui.View<bloodify.app.Msg>, key: str, glyph: str, label: str, size: f32, color: ui.Color, move msg: bloodify.app.Msg) {
+    let st = v.style(ui.Style {
+        font: ui.Font.aligned(size, ICONS, .Center), color: .Some(color), hover_color: .Some(white()), corners: .Circle
+        bg: .Some(ui.Color.clear()), hover_bg: .Some(tone(0.09)), pad: ui.Insets.xy(0.0, 9.0 - size * 0.18)
+    })
+    let side = size + 18.0
+    v.button_box(key, glyph, .Fixed { pt: side }, .Fixed { pt: side }, st, move msg)
+    v.describe_label(label)
+}
+
+/// Botón de reproducir: degradado de blanco a lila con el símbolo en tinta.
+pub fn play_button(mut v: ui.View<bloodify.app.Msg>, key: str, playing: bool, label: str, side: f32, move msg: bloodify.app.Msg) {
+    let size = side * 0.4
+    let st = v.style(ui.Style {
+        font: ui.Font.aligned(size, ICONS, .Center), color: .Some(ink()), corners: .Circle
+        gradient: .Some(ui.Gradient { from: white(), to: ui.Color.from_rgb(0xDACFFF, 1.0), vertical: true })
+        pad: ui.Insets.xy(0.0, (side - size) * 0.5 - size * 0.18)
+    })
+    v.button_box(key, if playing { PAUSE } else { PLAY }, .Fixed { pt: side }, .Fixed { pt: side }, st, move msg)
+    v.describe_label(label)
+}
+
+pub fn pill(mut v: ui.View<bloodify.app.Msg>, key: str, label: str, on: bool, move msg: bloodify.app.Msg) {
+    let base = ui.Style { font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, .Center), corners: .Capsule, pad: ui.Insets.xy(13.0, 6.0) }
+    let st = v.style(if on {
+        ui.Style { color: .Some(ink()), gradient: .Some(ui.Gradient { from: white(), to: ui.Color.from_rgb(0xD8CEFF, 1.0), vertical: true }), ..base }
+    } else {
+        ui.Style { color: .Some(white()), bg: .Some(tone(0.1)), hover_bg: .Some(tone(0.17)), ..base }
+    })
+    v.button_styled(key, label, st, move msg)
+}
+
+/// Imagen con esquinas redondeadas, o un símbolo sobre un degradado si no la hay.
+pub fn cover(mut v: ui.View<bloodify.app.Msg>, key: str, image: ui.ImageId, side: f32, radius: f32, glyph: str) {
+    let back = ui.Style { radius, clip_children: true }
+    let look = v.style(if glyph == HEART_FULL {
+        ui.Style { gradient: .Some(ui.Gradient { from: ui.Color.from_rgb(0x7A4DFF, 1.0), to: ui.Color.from_rgb(0xE4C9FF, 1.0), vertical: true }), ..back }
+    } else if image.is_none() {
+        ui.Style { gradient: .Some(ui.Gradient { from: ui.Color.from_rgb(0x3A3358, 1.0), to: ui.Color.from_rgb(0x232038, 1.0), vertical: true }), ..back }
+    } else {
+        back
+    })
+    let pt = std.f32.min(side * 0.36, 56.0)
+    let st = v.style(ui.Style { font: ui.Font.aligned(pt, ICONS, .Center), color: .Some(if glyph == HEART_FULL { white() } else { faint() }) })
+    v.col(key, ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: side }, align: .Center, justify: .Center, style: look }) { mut v =>
+        if image.is_none() {
+            v.text_box("glyph", glyph, .Fixed { pt: side }, .Fixed { pt: pt * 1.4 }, st)
+        } else {
+            v.image("img", ui.Size { w: side, h: side }, image)
+        }
+        v.decorative()
+    }
+}
+
+/// Barra horizontal que se arrastra. `ratio` va de 0 a 1.
+pub fn drag_bar(mut v: ui.View<bloodify.app.Msg>, key: str, label: str, ratio: f32, w: f32, send: |f32| -> bloodify.app.Msg) {
+    let r = std.f32.clamp(ratio, 0.0, 1.0)
+    let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+    let track = v.style(ui.Style { corners: .Capsule, bg: .Some(tone(0.18)), clip_children: true })
+    let fill = v.style(ui.Style { corners: .Capsule, bg: .Some(white()) })
+    let knob = v.style(ui.Style { corners: .Circle, bg: .Some(white()) })
+    let less = send(std.f32.max(r - 0.05, 0.0))
+    let more = send(std.f32.min(r + 0.05, 1.0))
+    v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 20.0 } }) { mut v =>
+        v.row("shape", ui.Box { h: .Fill, align: .Center }) { mut v =>
+            v.decorative()
+            v.row("track", ui.Box { h: .Fixed { pt: 4.0 }, style: track }) { mut v =>
+                v.rect("fill", ui.Box { w: .Fixed { pt: w * r }, h: .Fill, style: fill })
+            }
+        }
+        v.row("thumb", ui.Box { h: .Fill, align: .Center }) { mut v =>
+            v.decorative()
+            v.spacer("to", .Fixed { pt: (w - 12.0) * r }, .Fixed { pt: 1.0 })
+            v.rect("knob", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 12.0 }, style: knob })
+        }
+        v.button_box("grab", "", .Fill, .Fill, clear, more.clone())
+        v.describe_label(label)
+        v.describe_range(r * 100.0, 0.0, 100.0, true, true)
+        v.on_drag() { ev => if ev.kind is .Cancel || ev.rect.w <= 0.0 { .None } else { .Some(send((ev.x - ev.rect.x) / ev.rect.w)) } }
+        v.on_key(.Left, ui.Mods {}, less)
+        v.on_key(.Right, ui.Mods {}, more)
+    }
+}
+
+/// Campo de texto en cápsula. `lead` deja sitio a la izquierda para un símbolo.
+pub fn field_look(lead: f32) -> ui.Style {
+    ui.Style {
+        corners: .Capsule, bg: .Some(tone(0.13)), color: .Some(white()), border_w: 1.0, border: .Some(tone(0.16))
+        pad: ui.Insets { left: lead, top: 10.0, right: 18.0, bottom: 10.0 }
+        font: ui.Font { line_height: 22.0, trim_line_height: false, ..ui.Font.sized(15.0, ui.FACE_REGULAR) }
+    }
+}
+
+/// Panel de cristal: translúcido, con borde fino y esquinas grandes.
+pub fn panel_look() -> ui.Style {
+    ui.Style { radius: 26.0, bg: .Some(ui.Color.from_rgb(0x1A1A2C, 0.62)), border_w: 1.0, border: .Some(tone(0.13)), clip_children: true }
+}

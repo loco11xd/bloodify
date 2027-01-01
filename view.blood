@@ -1,0 +1,939 @@
+/// La ventana de BLOODIFY, con la distribución del estilo de cristal de Mystify: biblioteca a la
+/// izquierda, página en el centro, panel a la derecha y reproductor flotante abajo.
+namespace bloodify.view
+
+const SIDE: f32 = 304.0
+const GAP: f32 = 12.0
+const CARD: f32 = 168.0
+const SPACE: f32 = 18.0
+const ENTRY: f32 = 64.0
+const HEAD: f32 = 184.0
+const BAR: f32 = 76.0
+/// Hueco al final de cada página para que el reproductor no tape lo último.
+const BAR_ROOM: f32 = 104.0
+
+fn pic(a: bloodify.app.App, url: str, side: u32) -> ui.ImageId {
+    if a.pics.get_cloned(bloodify.app.pic_key(url, side)) is .Some(p) { p.image } else { ui.ImageId.none() }
+}
+
+fn local_art(a: bloodify.app.App, artist: str, album: str) -> ui.ImageId {
+    a.covers.get_cloned(bloodify.app.album_key(artist, album)) ?? ui.ImageId.none()
+}
+
+fn glyph_of(k: bloodify.spotify.Kind) -> str {
+    match k {
+        .Album => bloodify.kit.NOTE
+        .Artist => bloodify.kit.PERSON
+        .Playlist => bloodify.kit.LIST
+    }
+}
+
+fn plural(n: u64, one: str, many: str) -> str { if n == 1 { "1 ${one}" } else { "${n} ${many}" } }
+
+fn about(c: bloodify.spotify.Card) -> str {
+    match c.kind {
+        .Album => if c.by.is_empty() { "Álbum" } else { "Álbum, ${c.by}" }
+        .Artist => "Artista"
+        .Playlist => if c.by.is_empty() { "Playlist" } else { "Playlist, ${c.by}" }
+    }
+}
+
+/// Lo que muestra el reproductor, venga de Spotify o de este equipo.
+struct Now {
+    title: str = "Nada sonando"
+    artist: str = "Elige una canción"
+    image: ui.ImageId = ui.ImageId.none()
+    tint: u32 = 0
+    liked: Option<bool> = .None
+    like: bloodify.app.Msg = .CloseNotice
+    pos: u64 = 0
+    dur: u64 = 0
+    playing: bool = false
+    volume: f32 = 0.0
+}
+
+fn now_of(a: bloodify.app.App) -> Now {
+    if a.remote {
+        let n = Now { pos: a.acc.position(), playing: a.acc.player.playing }
+        if a.acc.player.track is .Some(t) {
+            n.title = t.title.clone()
+            n.artist = t.artist.clone()
+            n.image = pic(a, t.cover, bloodify.app.COVER)
+            if a.pics.get_cloned(t.cover) is .Some(p) { n.tint = p.tint }
+            n.liked = .Some(a.acc.is_liked(t.uri))
+            n.like = .LikeTrack(t.uri.clone())
+            n.dur = t.duration_ms
+        }
+        if a.acc.player.device is .Some(d) { n.volume = (d.volume ?? 0).to_f32() / 100.0 }
+        return n
+    }
+    let n = Now { volume: a.lib.volume }
+    if a.now is .Some(s) {
+        n.title = s.title.clone()
+        n.artist = s.artist.clone()
+        n.image = local_art(a, s.artist, s.album)
+        n.tint = a.tints.get_cloned(bloodify.app.album_key(s.artist, s.album)) ?? 0
+        n.liked = .Some(a.lib.is_liked(s.id))
+        n.like = .Like(s.id)
+        n.pos = a.pos_ms
+        n.dur = a.dur_ms
+        n.playing = a.is_playing()
+    }
+    n
+}
+
+// --- Biblioteca lateral ---
+
+fn place_tab(mut v: ui.View<bloodify.app.Msg>, key: str, glyph: str, label: str, on: bool, move msg: bloodify.app.Msg) {
+    let color = if on { bloodify.kit.white() } else { bloodify.kit.muted() }
+    let look = v.style(ui.Style { radius: 14.0, bg: .Some(if on { bloodify.kit.tone(0.13) } else { ui.Color.clear() }), hover_bg: .Some(bloodify.kit.tone(if on { 0.16 } else { 0.07 })) })
+    let mark = v.style(ui.Style { font: ui.Font.aligned(16.0, ui.FACE_USER, .Center), color: .Some(color) })
+    let word = v.style(ui.Style { font: ui.Font { line_height: 18.0, trim_line_height: false, ..ui.Font.aligned(12.0, ui.FACE_SEMIBOLD, .Center) }, color: .Some(color) })
+    v.col(key, ui.Box { h: .Fixed { pt: 48.0 }, align: .Center, justify: .Center, gap: 1.0, style: look }) { mut v =>
+        v.on_click(move msg)
+        v.describe_click_label(label)
+        v.text_box("i", glyph, .Fill, .Fixed { pt: 20.0 }, mark)
+        v.decorative()
+        v.text_box("t", label, .Fill, .Hug, word)
+    }
+}
+
+fn shelf_row(mut v: ui.View<bloodify.app.Msg>, ix: u64, image: ui.ImageId, glyph: str, round: bool, title: str, sub: str, on: bool, move msg: bloodify.app.Msg) {
+    let look = v.style(ui.Style { radius: 12.0, pad: ui.Insets.xy(8.0, 6.0), bg: .Some(if on { bloodify.kit.tone(0.1) } else { ui.Color.clear() }), hover_bg: .Some(bloodify.kit.tone(0.07)) })
+    v.row_ix(ix, ui.Box { align: .Center, gap: 10.0, style: look }) { mut v =>
+        v.on_click(move msg)
+        bloodify.kit.cover(mut v, "art", image, 40.0, if round { 20.0 } else { 8.0 }, glyph)
+        v.col("names", ui.Box {}) { mut v =>
+            bloodify.kit.one_line(mut v, "t", title, 14.5, ui.FACE_SEMIBOLD, if on { bloodify.kit.accent() } else { bloodify.kit.white() })
+            bloodify.kit.one_line(mut v, "s", sub, 12.5, ui.FACE_REGULAR, bloodify.kit.muted())
+        }
+    }
+}
+
+fn shelf(a: bloodify.app.App, mut v: ui.View<bloodify.app.Msg>) {
+    let look = v.style(bloodify.kit.panel_look())
+    let linked = a.acc.link is .In
+    v.col("shelf", ui.Box { w: .Fixed { pt: SIDE }, h: .Fill, gap: 10.0, pad: ui.Insets { left: 12.0, top: 12.0, right: 12.0, bottom: 0.0 }, style: look }) { mut v =>
+        v.row("top", ui.Box { align: .Center, gap: 2.0 }) { mut v =>
+            let dim = bloodify.kit.tone(0.25)
+            bloodify.kit.icon(mut v, "back", bloodify.kit.BACK, "Atrás", 14.0, if a.past.len() > 0 { bloodify.kit.white() } else { dim }, .Back)
+            bloodify.kit.icon(mut v, "forward", bloodify.kit.FORWARD, "Adelante", 14.0, if a.future.len() > 0 { bloodify.kit.white() } else { dim }, .Forward)
+            v.space()
+            bloodify.kit.icon(mut v, "settings", bloodify.kit.GEAR, "Ajustes", 16.0, if a.page is .Settings { bloodify.kit.accent() } else { bloodify.kit.muted() }, .Go(.Settings))
+            if linked { bloodify.kit.cover(mut v, "me", pic(a, a.acc.photo, bloodify.app.SMALL), 30.0, 15.0, bloodify.kit.PERSON) }
+        }
+        v.row("places", ui.Box { gap: 4.0 }) { mut v =>
+            place_tab(mut v, "home", bloodify.kit.HOME, "Inicio", a.page is .Home, .Go(.Home))
+            place_tab(mut v, "recents", bloodify.kit.RECENT, "Recientes", a.page is .Recent, .Go(.Recent))
+            let local = a.page is .Albums | .Album(_) | .Artists | .Artist(_) | .Songs | .Liked | .Playlists | .Playlist(_)
+            place_tab(mut v, "local", bloodify.kit.FOLDER, "Mi equipo", local, .Go(.Albums))
+        }
+        v.row("title", ui.Box { align: .Center, pad: ui.Insets { left: 8.0, top: 4.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.text("t", "Biblioteca", v.style(bloodify.kit.line(17.0, ui.FACE_BOLD, bloodify.kit.white())))
+            v.describe_heading()
+            v.space()
+            bloodify.kit.icon(mut v, "add", bloodify.kit.ADD, "Crear una playlist", 14.0, bloodify.kit.muted(), .Creating(!a.creating))
+        }
+        v.row("kinds", ui.Box { gap: 6.0 }) { mut v =>
+            bloodify.kit.pill(mut v, "p", "Playlists", a.filter is .Some(.Playlist), .Filter(.Some(.Playlist)))
+            bloodify.kit.pill(mut v, "a", "Álbumes", a.filter is .Some(.Album), .Filter(.Some(.Album)))
+            bloodify.kit.pill(mut v, "r", "Artistas", a.filter is .Some(.Artist), .Filter(.Some(.Artist)))
+        }
+        v.scroll("list", ui.Box { h: .Fill, gap: 0.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 14.0 } }) { mut v =>
+            let lists = a.filter is .None | .Some(.Playlist)
+            if linked {
+                if lists {
+                    shelf_row(mut v, 0, ui.ImageId.none(), bloodify.kit.HEART_FULL, false, "Canciones que te gustan", if a.acc.liked_total > 0 { plural(a.acc.liked_total, "canción", "canciones") } else { "Spotify" }, a.page is .Online && a.acc.place == "liked", .OpenLiked)
+                    for i in 0..a.acc.playlists.len() { shelf_card(a, mut v, 1000 + i, a.acc.playlists[i]) }
+                }
+                if a.filter is .None | .Some(.Album) { for i in 0..a.acc.albums.len() { shelf_card(a, mut v, 2000 + i, a.acc.albums[i]) } }
+                if a.filter is .None | .Some(.Artist) { for i in 0..a.acc.artists.len() { shelf_card(a, mut v, 3000 + i, a.acc.artists[i]) } }
+            }
+            if lists {
+                shelf_row(mut v, 1, ui.ImageId.none(), bloodify.kit.HEART_FULL, false, "Favoritas", "${plural(a.lib.liked.len(), "canción", "canciones")} en tu equipo", a.page is .Liked, .Go(.Liked))
+                for i in 0..a.lib.playlists.len() {
+                    shelf_row(mut v, 5000 + i, ui.ImageId.none(), bloodify.kit.LIST, false, a.lib.playlists[i].name, "Playlist en tu equipo", a.page == .Playlist(i), .Go(.Playlist(i)))
+                }
+            }
+            if !linked {
+                if a.filter is .Some(.Album) { for i in 0..std.num.min(a.albums.len(), 200) {
+                    let x = a.albums[i]
+                    shelf_row(mut v, 6000 + i, local_art(a, x.artist, x.name), bloodify.kit.NOTE, false, x.name, "Álbum, ${x.artist}", a.page == .Album(i), .Go(.Album(i)))
+                } }
+                if a.filter is .Some(.Artist) { for i in 0..std.num.min(a.artists.len(), 200) {
+                    shelf_row(mut v, 7000 + i, ui.ImageId.none(), bloodify.kit.PERSON, true, a.artists[i].name, "Artista", a.page == .Artist(i), .Go(.Artist(i)))
+                } }
+            }
+        }
+    }
+}
+
+fn shelf_card(a: bloodify.app.App, mut v: ui.View<bloodify.app.Msg>, ix: u64, c: bloodify.spotify.Card) {
+    let on = a.page is .Online && a.acc.place == c.uri()
+    shelf_row(mut v, ix, pic(a, c.small, bloodify.app.SMALL), glyph_of(c.kind), c.kind is .Artist, c.name, about(c), on, .OpenCard(c.clone()))
+}
+
+// --- Fichas y listas ---
+
+/// Una ficha de una cuadrícula: portada, nombre y una línea gris.
+struct Tile {
+    image: ui.ImageId = ui.ImageId.none()
+    glyph: str = "\u{E8D6}"
+    round: bool = false
+    title: str
+    sub: str = ""
+    open: bloodify.app.Msg
+    play: Option<bloodify.app.Msg> = .None
+}
+
+fn columns(w: f32) -> (u64, f32) {
+    let n = std.num.max(std.f32.round((w + SPACE) / (CARD + SPACE)).to_u64(), 2)
+    (n, (w + SPACE) / n.to_f32() - SPACE)
+}
+
+fn tile(mut v: ui.View<bloodify.app.Msg>, ix: u64, t: Tile, z: f32) {
+    let look = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+    let rise = v.style(ui.Style { opacity: 0.0, hover_opacity: .Some(1.0), inherit_hover: true, pad: ui.Insets.all(9.0) })
+    v.col_ix(ix, ui.Box { w: .Fixed { pt: z }, gap: 0.0, style: look }) { mut v =>
+        v.on_click(t.open.clone())
+        v.stack("art", ui.Box { w: .Fixed { pt: z }, h: .Fixed { pt: z } }) { mut v =>
+            bloodify.kit.cover(mut v, "img", t.image, z, if t.round { z * 0.5 } else { 14.0 }, t.glyph)
+            if t.play is .Some(m) {
+                v.col("over", ui.Box { h: .Fill, align: .End, justify: .End, style: rise }) { mut v =>
+                    bloodify.kit.play_button(mut v, "play", false, "Reproducir ${t.title}", 44.0, m.clone())
+                }
+            }
+        }
+        v.spacer("gap", .Fill, .Fixed { pt: 7.0 })
+        bloodify.kit.one_line(mut v, "t", t.title, 14.5, ui.FACE_SEMIBOLD, bloodify.kit.white())
+        bloodify.kit.one_line(mut v, "s", t.sub, 13.0, ui.FACE_REGULAR, bloodify.kit.muted())
+    }
+}
+
+fn section(mut v: ui.View<bloodify.app.Msg>, key: str, title: str) {
+    let st = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 14.0, right: 0.0, bottom: 2.0 }, ..bloodify.kit.line(20.0, ui.FACE_BOLD, bloodify.kit.white()) })
+    v.text(key, title, st)
+    v.describe_heading()
+}
+
+/// Cuadrícula de fichas. `rows` limita las filas; 0 las muestra todas.
+fn grid(mut v: ui.View<bloodify.app.Msg>, key: str, tiles: Vec<Tile>, w: f32, rows: u64) {
+    let (n, z) = columns(w)
+    let shown = if rows == 0 { tiles.len() } else { std.num.min(tiles.len(), n * rows) }
+    v.col(key, ui.Box { gap: SPACE + 2.0 }) { mut v =>
+        let start: u64 = 0
+        while start < shown {
+            v.row_ix(start, ui.Box { gap: SPACE }) { mut v =>
+                for i in start..std.num.min(start + n, shown) { tile(mut v, i, tiles[i], z) }
+            }
+            start += n
+        }
+    }
+}
+
+fn card_tile(a: bloodify.app.App, c: bloodify.spotify.Card) -> Tile {
+    let sub = match c.kind {
+        .Album => if c.by.is_empty() { c.year.clone() } else { c.by.clone() }
+        .Artist => "Artista"
+        .Playlist => if c.by.is_empty() { "Playlist" } else { "De ${c.by}" }
+    }
+    Tile { image: pic(a, c.cover, bloodify.app.COVER), glyph: glyph_of(c.kind).clone(), round: c.kind is .Artist, title: c.name.clone(), sub, open: .OpenCard(c.clone()), play: .Some(.PlayCard(c.uri())) }
+}
+
+fn card_tiles(a: bloodify.app.App, list: Vec<bloodify.spotify.Card>) -> Vec<Tile> { [card_tile(a, c) for c in list] }
+
+fn track_tiles(a: bloodify.app.App, list: Vec<bloodify.spotify.Track>, which: bloodify.online.List) -> Vec<Tile> {
+    let out: Vec<Tile> = []
+    for i in 0..std.num.min(list.len(), 12) {
+        let t = list[i]
+        out.push(Tile { image: pic(a, t.cover, bloodify.app.COVER), title: t.title.clone(), sub: t.artist.clone(), open: .PlayTrack(which, i), play: .Some(.PlayTrack(which, i)) })
+    }
+    out
+}
+
+/// Todo lo que cambia entre una fila de Spotify y una de este equipo.
+struct Row {
+    image: ui.ImageId
+    title: str
+    sub: str
+    dur: u64
+    on: bool
+    liked: bool
+    play: bloodify.app.Msg
+    like: bloodify.app.Msg
+    enqueue: bloodify.app.Msg
+    add: bloodify.app.Msg
+    remove: Option<bloodify.app.Msg> = .None
+}
+
+fn song_row(mut v: ui.View<bloodify.app.Msg>, ix: u64, n: u64, r: Row) {
+    let look = v.style(ui.Style { radius: 12.0, pad: ui.Insets.xy(8.0, 4.0), bg: .Some(if r.on { bloodify.kit.tone(0.09) } else { ui.Color.clear() }), hover_bg: .Some(bloodify.kit.tone(0.07)) })
+    let num = v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Right), color: .Some(bloodify.kit.faint()) })
+    v.row_ix(ix, ui.Box { align: .Center, gap: 10.0, style: look }) { mut v =>
+        v.on_click(r.play.clone())
+        v.text_box("n", "${n}", .Fixed { pt: 28.0 }, .Hug, num)
+        bloodify.kit.cover(mut v, "art", r.image, 40.0, 8.0, bloodify.kit.NOTE)
+        v.col("names", ui.Box {}) { mut v =>
+            bloodify.kit.one_line(mut v, "t", r.title, 14.5, ui.FACE_SEMIBOLD, if r.on { bloodify.kit.accent() } else { bloodify.kit.white() })
+            bloodify.kit.one_line(mut v, "s", r.sub, 12.5, ui.FACE_REGULAR, bloodify.kit.muted())
+        }
+        bloodify.kit.icon(mut v, "like", if r.liked { bloodify.kit.HEART_FULL } else { bloodify.kit.HEART }, if r.liked { "Quitar de favoritas" } else { "Añadir a favoritas" }, 14.0, if r.liked { bloodify.kit.pink() } else { bloodify.kit.faint() }, r.like.clone())
+        bloodify.kit.icon(mut v, "enqueue", bloodify.kit.QUEUE, "Añadir a la cola", 14.0, bloodify.kit.faint(), r.enqueue.clone())
+        if r.remove is .Some(m) {
+            bloodify.kit.icon(mut v, "remove", bloodify.kit.CLOSE, "Quitar de la playlist", 12.0, bloodify.kit.faint(), m.clone())
+        } else {
+            bloodify.kit.icon(mut v, "add", bloodify.kit.ADD, "Añadir a una playlist", 13.0, bloodify.kit.faint(), r.add.clone())
+        }
+        v.text_box("dur", bloodify.app.clock(r.dur), .Fixed { pt: 48.0 }, .Hug, num)
+    }
+}
+
+fn online_rows(a: bloodify.app.App, mut v: ui.View<bloodify.app.Msg>, key: str, which: bloodify.online.List, limit: u64) {
+    let list = a.acc.list(which)
+    let playing = if a.remote && a.acc.player.track is .Some(t) { t.uri.clone() } else { "" }
+    let mine = which is .Open && a.acc.head is .Some(c) && c.kind is .Playlist && c.by_id == a.acc.me_id
+    v.col(key, ui.Box { gap: 2.0 }) { mut v =>
+        for i in 0..std.num.min(list.len(), limit) {
+            let t = list[i]
+            song_row(mut v, i, i + 1, Row {
+                image: pic(a, t.small, bloodify.app.SMALL), title: t.title.clone()
+                sub: if t.album.is_empty() { t.artist.clone() } else { "${t.artist} · ${t.album}" }
+                dur: t.duration_ms, on: t.uri == playing, liked: a.acc.is_liked(t.uri)
+                play: .PlayTrack(which, i), like: .LikeTrack(t.uri.clone()), enqueue: .EnqueueTrack(t.uri.clone(), t.title.clone())
+                add: .AddingTrack(t.uri.clone()), remove: if mine { .Some(.RemoveTrack(i)) } else { .None }
+            })
+        }
+    }
+}
+
+fn local_rows(a: bloodify.app.App, mut v: ui.View<bloodify.app.Msg>) {
+    let playing: u64 = if a.now is .Some(s) && !a.remote { s.id } else { 0 }
+    let in_list = a.page is .Playlist(_)
+    let shown = std.num.min(a.rows.len(), a.shown)
+    v.col("songs", ui.Box { gap: 2.0 }) { mut v =>
+        for i in 0..shown {
+            let s = a.rows[i]
+            song_row(mut v, i, i + 1, Row {
+                image: local_art(a, s.artist, s.album), title: s.title.clone(), sub: "${s.artist} · ${s.album}", dur: s.duration_ms
+                on: playing != 0 && s.id == playing, liked: a.lib.is_liked(s.id)
+                play: .PlayRow(i), like: .Like(s.id), enqueue: .Enqueue(s.id), add: .Adding(.Some(s.id))
+                remove: if in_list { .Some(.RemoveRow(s.id)) } else { .None }
+            })
+        }
+    }
+    if a.rows.len() > shown { bloodify.kit.pill(mut v, "more", "Mostrar más", false, .More) }
+}
+
+// --- Páginas ---
+
+fn note(mut v: ui.View<bloodify.app.Msg>, key: str, s: str) {
+    v.text_box(key, s, .Fill, .Hug, v.style(bloodify.kit.line(14.0, ui.FACE_REGULAR, bloodify.kit.muted())))
+}
+
+fn page_title(a: bloodify.app.App, mut v: ui.View<bloodify.app.Msg>) {
+    v.row("title_row", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+        v.text("title", a.title(), v.style(bloodify.kit.line(30.0, ui.FACE_BOLD, bloodify.kit.white())))
+        v.describe_heading()
+        v.space()
+        if a.page is .Playlist(p) { bloodify.kit.icon(mut v, "drop", bloodify.kit.TRASH, "Borrar la playlist", 15.0, bloodify.kit.muted(), .DropPlaylist(p)) }
+        let local = a.page is .Songs | .Liked | .Album(_) | .Artist(_) | .Playlist(_)
+        if local && a.rows.len() > 0 { bloodify.kit.play_button(mut v, "all", false, "Reproducir todo", 44.0, .PlayAll) }
+    }
+}
+
+/// Ficha baja de la portada: imagen, nombre y una línea.
+fn entry(mut v: ui.View<bloodify.app.Msg>, ix: u64, t: Tile, w: f32) {
+    let look = v.style(ui.Style { radius: 10.0, pad: ui.Insets.all(4.0), bg: .Some(bloodify.kit.tone(0.07)), hover_bg: .Some(bloodify.kit.tone(0.13)) })
+    v.row_ix(ix, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: ENTRY }, align: .Center, gap: 12.0, style: look }) { mut v =>
+        v.on_click(t.open.clone())
+        bloodify.kit.cover(mut v, "art", t.image, ENTRY - 8.0, 8.0, t.glyph)
+        v.col("names", ui.Box {}) { mut v =>
+            bloodify.kit.one_line(mut v, "t", t.title, 15.0, ui.FACE_SEMIBOLD, bloodify.kit.white())
+            bloodify.kit.one_line(mut v, "s", t.sub, 13.0, ui.FACE_REGULAR, bloodify.kit.muted())
+        }
+    }
+}
+
+fn connect_card(a: bloodify.app.App, mut v: ui.View<bloodify.app.Msg>) {
+    let look = v.style(ui.Style { radius: 20.0, pad: ui.Insets.all(20.0), bg: .Some(bloodify.kit.tone(0.08)), border_w: 1.0, border: .Some(bloodify.kit.tone(0.1)) })
+    v.col("connect", ui.Box { gap: 10.0, style: look }) { mut v =>
+        if a.acc.link is .Browser {
+            v.text("h", "Termina en el navegador", v.style(bloodify.kit.line(20.0, ui.FACE_BOLD, bloodify.kit.white())))
+            note(mut v, "p", "Acepta el permiso en la página de Spotify. Esta ventana seguirá sola.")
+            v.row("b", ui.Box { gap: 8.0 }) { mut v => bloodify.kit.pill(mut v, "cancel", "Cancelar", false, .CancelLink) }
+        } else {
+            v.text("h", "Conecta tu cuenta de Spotify", v.style(bloodify.kit.line(20.0, ui.FACE_BOLD, bloodify.kit.white())))
+            note(mut v, "p", "Tus playlists, tus canciones guardadas y la búsqueda de Spotify, aquí. Para reproducir hace falta una cuenta Premium.")
+            v.row("b", ui.Box { gap: 8.0 }) { mut v =>
+                if bloodify.spotify.is_client_id(a.acc.client_id) {
+                    bloodify.kit.pill(mut v, "link", "Conectar", true, .Link)
+                } else if !(a.page is .Settings) {
+                    bloodify.kit.pill(mut v, "go", "Preparar la conexión", true, .Go(.Settings))
+                }
+            }
+        }
+    }
+}
+
+fn home(a: bloodify.app.App, w: f32, mut v: ui.View<bloodify.app.Msg>) {
+    let linked = a.acc.link is .In
+    if !linked { connect_card(a, mut v) }
+    let quick: Vec<Tile> = []
+    if linked {
+        quick.push(Tile { glyph: bloodify.kit.HEART_FULL.clone(), title: "Canciones que te gustan", sub: if a.acc.liked_total > 0 { plural(a.acc.liked_total, "canción", "canciones") } else { "Spotify" }, open: .OpenLiked })
+        for i in 0..std.num.min(a.acc.playlists.len(), 7) {
+            let c = a.acc.playlists[i]
+            quick.push(Tile { image: pic(a, c.cover, bloodify.app.COVER), glyph: bloodify.kit.LIST.clone(), title: c.name.clone(), sub: about(c), open: .OpenCard(c.clone()) })
+        }
+    } else if a.lib.songs.len() > 0 {
+        quick.push(Tile { glyph: bloodify.kit.HEART_FULL.clone(), title: "Favoritas", sub: plural(a.lib.liked.len(), "canción", "canciones"), open: .Go(.Liked) })
+        for i in 0..std.num.min(a.albums.len(), 7) {
+            let x = a.albums[i]
+            quick.push(Tile { image: local_art(a, x.artist, x.name), title: x.name.clone(), sub: x.artist.clone(), open: .Go(.Album(i)) })
+        }
+    }
+    let n: u64 = if w < 560.0 { 1 } else { 2 }
+    let cell = (w - 10.0 * (n - 1).to_f32()) / n.to_f32()
+    v.col("quick", ui.Box { gap: 10.0 }) { mut v =>
+        let start: u64 = 0
+        while start < quick.len() {
+            v.row_ix(start, ui.Box { gap: 10.0 }) { mut v =>
+                for i in start..std.num.min(start + n, quick.len()) { entry(mut v, i, quick[i], cell) }
+            }
+            start += n
+        }
+    }
+    if linked {
+        if a.acc.recent.len() > 0 {
+            section(mut v, "s1", "Escuchado hace poco")
+            grid(mut v, "g1", track_tiles(a, a.acc.recent, .Recent), w, 1)
+        }
+        if a.acc.artists.len() > 0 {
+            section(mut v, "s2", "Tus artistas más escuchados")
+            grid(mut v, "g2", card_tiles(a, a.acc.artists), w, 1)
+        }
+        if a.acc.top.len() > 0 {
+            section(mut v, "s3", "Tus canciones del último mes")
+            grid(mut v, "g3", track_tiles(a, a.acc.top, .Top), w, 1)
+        }
+        if a.acc.albums.len() > 0 {
+            section(mut v, "s4", "Álbumes guardados")
+            grid(mut v, "g4", card_tiles(a, a.acc.albums), w, 1)
+        }
+    }
+    if a.albums.len() > 0 {
+        section(mut v, "s5", "En tu equipo")
+        grid(mut v, "g5", album_tiles(a, 12), w, 1)
+    } else if !linked {
+        welcome(a, mut v)
+    }
+}
+
+fn album_tiles(a: bloodify.app.App, limit: u64) -> Vec<Tile> {
+    let out: Vec<Tile> = []
+    for i in 0..std.num.min(a.albums.len(), limit) {
+        let x = a.albums[i]
+        out.push(Tile { image: local_art(a, x.artist, x.name), title: x.name.clone(), sub: x.artist.clone(), open: .Go(.Album(i)) })
+    }
+    out
+}
+
+fn online(a: bloodify.app.App, w: f32, mut v: ui.View<bloodify.app.Msg>) {
+    let liked = a.acc.place == "liked"
+    let tight = w < 560.0
+    let z = if tight { 116.0 } else { HEAD }
+    let (image, glyph, kind, by) = if a.acc.head is .Some(c) {
+        (pic(a, c.cover, bloodify.app.COVER), glyph_of(c.kind).clone(), c.kind, c.by.clone())
+    } else {
+        (ui.ImageId.none(), bloodify.kit.HEART_FULL.clone(), bloodify.spotify.Kind.Playlist, a.acc.me.clone())
+    }
+    let year = if a.acc.head is .Some(c) { c.year.clone() } else { "" }
+    v.row("head", ui.Box { gap: 24.0, h: .Fixed { pt: z } }) { mut v =>
+        bloodify.kit.cover(mut v, "art", image, z, if kind is .Artist { z * 0.5 } else { 18.0 }, glyph)
+        v.col("words", ui.Box { h: .Fill, gap: 4.0 }) { mut v =>
+            bloodify.kit.one_line(mut v, "title", a.title(), if tight { 22.0 } else { 30.0 }, ui.FACE_BOLD, bloodify.kit.white())
+            let facts: Vec<str> = [if liked { "Playlist" } else { match kind { .Album => "Álbum", .Artist => "Artista", .Playlist => "Playlist" } }]
+            if !by.is_empty() { facts.push(by.clone()) }
+            if !year.is_empty() { facts.push(year.clone()) }
+            if !(kind is .Artist) && a.acc.total > 0 { facts.push(plural(a.acc.total, "canción", "canciones")) }
+            let all = ""
+            for f in facts {
+                if !all.is_empty() { all.push(" · ") }
+                all.push(f)
+            }
+            bloodify.kit.one_line(mut v, "facts", all, 14.0, ui.FACE_REGULAR, bloodify.kit.muted())
+            v.space()
+            v.row("actions", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                if !liked || a.acc.tracks.len() > 0 { bloodify.kit.play_button(mut v, "play", false, "Reproducir", 44.0, .PlayOpen) }
+                if a.acc.head is .Some(c) && !(c.kind is .Playlist) && a.acc.link is .In {
+                    let on = a.acc.is_liked(c.uri())
+                    if c.kind is .Album { bloodify.kit.icon(mut v, "save", if on { bloodify.kit.HEART_FULL } else { bloodify.kit.HEART }, if on { "Quitar de tu biblioteca" } else { "Guardar en tu biblioteca" }, 18.0, if on { bloodify.kit.pink() } else { bloodify.kit.muted() }, .LikeTrack(c.uri())) }
+                }
+            }
+        }
+    }
+    v.spacer("gap", .Fill, .Fixed { pt: 10.0 })
+    if a.acc.refused { note(mut v, "refused", "Spotify no deja ver las canciones de esta página desde otras aplicaciones. Puedes probar a reproducirla.") }
+    if kind is .Artist && a.acc.tracks.len() > 0 { section(mut v, "songs_h", "Canciones") }
+    online_rows(a, mut v, "songs", .Open, 100000)
+    if a.acc.has_more() { bloodify.kit.pill(mut v, "more", "Mostrar más", false, .MoreOnline) }
+    if a.acc.discs.len() > 0 {
+        section(mut v, "discs_h", "Discografía")
+        grid(mut v, "discs", card_tiles(a, a.acc.discs), w, 0)
+    }
+    if a.acc.loading { note(mut v, "loading", "Cargando…") } else if a.acc.tracks.len() == 0 && a.acc.discs.len() == 0 && !a.acc.refused { note(mut v, "empty", "Aquí no hay canciones todavía.") }
+}
+
+fn search(a: bloodify.app.App, w: f32, mut v: ui.View<bloodify.app.Msg>) {
+    let f = a.acc.found
+    if f.tracks.len() > 0 {
+        section(mut v, "h1", "Canciones")
+        online_rows(a, mut v, "tracks", .Found, 6)
+    }
+    if f.artists.len() > 0 {
+        section(mut v, "h2", "Artistas")
+        grid(mut v, "artists", card_tiles(a, f.artists), w, 1)
+    }
+    if f.albums.len() > 0 {
+        section(mut v, "h3", "Álbumes")
+        grid(mut v, "albums", card_tiles(a, f.albums), w, 1)
+    }
+    if f.playlists.len() > 0 {
+        section(mut v, "h4", "Playlists")
+        grid(mut v, "lists", card_tiles(a, f.playlists), w, 1)
+    }
+    if a.rows.len() > 0 {
+        section(mut v, "h5", "En tu equipo")
+        local_rows(a, mut v)
+    }
+    let any = f.tracks.len() + f.artists.len() + f.albums.len() + f.playlists.len() + a.rows.len() > 0
+    if !any {
+        let waiting = a.acc.link is .In && !(a.acc.search_at is .None)
+        note(mut v, "none", if a.query.trim().is_empty() { "Escribe el nombre de una canción, un artista o un álbum." } else if waiting { "Buscando…" } else { "Nada coincide con la búsqueda." })
+    }
+}
+
+fn local(a: bloodify.app.App, w: f32, mut v: ui.View<bloodify.app.Msg>) {
+    v.row("tabs", ui.Box { gap: 6.0 }) { mut v =>
+        bloodify.kit.pill(mut v, "albums", "Álbumes", a.page is .Albums | .Album(_), .Go(.Albums))
+        bloodify.kit.pill(mut v, "artists", "Artistas", a.page is .Artists | .Artist(_), .Go(.Artists))
+        bloodify.kit.pill(mut v, "songs", "Canciones", a.page is .Songs, .Go(.Songs))
+        bloodify.kit.pill(mut v, "liked", "Favoritas", a.page is .Liked, .Go(.Liked))
+        bloodify.kit.pill(mut v, "lists", "Playlists", a.page is .Playlists | .Playlist(_), .Go(.Playlists))
+    }
+    if a.lib.songs.len() == 0 {
+        welcome(a, mut v)
+        return
+    }
+    page_title(a, mut v)
+    if a.page is .Albums {
+        grid(mut v, "albums", album_tiles(a, a.shown), w, 0)
+        if a.albums.len() > a.shown { bloodify.kit.pill(mut v, "more", "Mostrar más", false, .More) }
+    } else if a.page is .Artists {
+        let tiles: Vec<Tile> = []
+        for i in 0..std.num.min(a.artists.len(), a.shown) {
+            tiles.push(Tile { glyph: bloodify.kit.PERSON.clone(), round: true, title: a.artists[i].name.clone(), sub: plural(a.artists[i].songs.len(), "canción", "canciones"), open: .Go(.Artist(i)) })
+        }
+        grid(mut v, "artists", tiles, w, 0)
+        if a.artists.len() > a.shown { bloodify.kit.pill(mut v, "more", "Mostrar más", false, .More) }
+    } else if a.page is .Playlists {
+        let tiles: Vec<Tile> = []
+        for i in 0..a.lib.playlists.len() {
+            tiles.push(Tile { glyph: bloodify.kit.LIST.clone(), title: a.lib.playlists[i].name.clone(), sub: plural(a.lib.playlists[i].songs.len(), "canción", "canciones"), open: .Go(.Playlist(i)) })
+        }
+        if tiles.len() == 0 { note(mut v, "none", "Crea una playlist con el botón + de la biblioteca.") } else { grid(mut v, "lists", tiles, w, 0) }
+    } else if a.rows.len() == 0 {
+        note(mut v, "empty", "Aquí no hay canciones todavía.")
+    } else {
+        local_rows(a, mut v)
+    }
+}
+
+fn recent(a: bloodify.app.App, mut v: ui.View<bloodify.app.Msg>) {
+    if a.acc.recent.len() > 0 {
+        section(mut v, "h1", "En Spotify")
+        online_rows(a, mut v, "tracks", .Recent, 50)
+    }
+    if a.rows.len() > 0 {
+        section(mut v, "h2", "En tu equipo")
+        local_rows(a, mut v)
+    }
+    if a.rows.len() == 0 && a.acc.recent.len() == 0 { note(mut v, "none", "Lo que escuches aparecerá aquí.") }
+}
+
+fn welcome(a: bloodify.app.App, mut v: ui.View<bloodify.app.Msg>) {
+    v.col("welcome", ui.Box { gap: 12.0, pad: ui.Insets.xy(0.0, 30.0) }) { mut v =>
+        v.text("h", if a.scan_total > 0 { "Leyendo tu música…" } else { "Música de tu equipo" }, v.style(bloodify.kit.line(20.0, ui.FACE_BOLD, bloodify.kit.white())))
+        if a.scan_total == 0 {
+            note(mut v, "p", "Añade una carpeta con archivos MP3, FLAC, M4A, WAV, WMA o AAC.")
+            v.row("b", ui.Box {}) { mut v => bloodify.kit.pill(mut v, "pick", "Añadir carpeta", true, .PickFolder) }
+        }
+    }
+}
+
+/// Si Spotify puede sonar en este equipo, y qué hacer si no.
+fn here_status(a: bloodify.app.App, mut v: ui.View<bloodify.app.Msg>) {
+    let text = match a.acc.here {
+        .Ready => "Listo: Spotify suena en BLOODIFY."
+        .Off | .Starting => "Preparando este equipo para que suene Spotify…"
+        .NoPlayer => "Para que Spotify suene aquí hace falta Soloist, su reproductor oficial y ligero. Descarga la versión de Windows y guarda «soloist.exe» en su carpeta."
+        .NoKey => "Falta tu clave de Soloist. Créala en el panel de Spotify, cópiala y pégala en la ventana que se abre con «Guardar la clave». Al pegarla no se ve nada: pulsa Intro."
+        .Unpaired => "Último paso, solo una vez: abre la app de Spotify en este equipo o en un móvil de la misma red, entra en su lista de dispositivos y elige BLOODIFY."
+        .Expired => "Esta versión de Soloist ha caducado: duran 90 días. Descarga la nueva y cambia «soloist.exe» en su carpeta."
+        .Failed => "Soloist se ha cerrado y Spotify no puede sonar en este equipo."
+    }
+    note(mut v, "t", text)
+    v.row("b", ui.Box { gap: 8.0 }) { mut v =>
+        if a.acc.here is .NoPlayer | .Expired {
+            bloodify.kit.pill(mut v, "get", "Descargar Soloist", true, .Launch(bloodify.spotify.SOLOIST.clone()))
+            bloodify.kit.pill(mut v, "dir", "Abrir su carpeta", false, .SoloistFolder)
+        }
+        if a.acc.here is .NoKey {
+            bloodify.kit.pill(mut v, "key", "Crear la clave", false, .Launch(bloodify.spotify.SOLOIST_KEY.clone()))
+            bloodify.kit.pill(mut v, "save", "Guardar la clave", true, .SoloistKey)
+        }
+        if a.acc.here is .Unpaired { bloodify.kit.pill(mut v, "app", "Abrir Spotify", true, .Launch("spotify:")) }
+        if a.acc.here is .Failed { bloodify.kit.pill(mut v, "newkey", "Cambiar la clave", false, .SoloistKey) }
+        if a.acc.here is .NoPlayer | .Expired | .Failed { bloodify.kit.pill(mut v, "again", "Reintentar", a.acc.here is .Failed, .PlayHere) }
+    }
+}
+
+fn account(a: bloodify.app.App, mut v: ui.View<bloodify.app.Msg>) {
+    section(mut v, "spotify_h", "Cuenta de Spotify")
+    if a.acc.link is .In {
+        v.row("who", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+            bloodify.kit.cover(mut v, "me", pic(a, a.acc.photo, bloodify.app.SMALL), 44.0, 22.0, bloodify.kit.PERSON)
+            v.text("n", if a.acc.me.is_empty() { "Conectando…" } else { a.acc.me }, v.style(bloodify.kit.line(16.0, ui.FACE_SEMIBOLD, bloodify.kit.white())))
+            bloodify.kit.pill(mut v, "out", "Desconectar", false, .Unlink)
+        }
+        v.col("here", ui.Box { gap: 10.0 }) { mut v => here_status(a, mut v) }
+        return
+    }
+    if a.acc.link is .Out {
+        note(mut v, "p1", "1. Entra en el panel de desarrolladores de Spotify con tu cuenta y crea una aplicación con el nombre que quieras. Marca «Web API».")
+        v.row("b1", ui.Box {}) { mut v => bloodify.kit.pill(mut v, "dash", "Abrir el panel de Spotify", false, .Launch(bloodify.spotify.DASHBOARD.clone())) }
+        note(mut v, "p2", "2. En «Redirect URI» pega esta dirección, tal cual: ${bloodify.spotify.REDIRECT}")
+        v.row("b2", ui.Box {}) { mut v => bloodify.kit.pill(mut v, "copy", "Copiar la dirección", false, .Copy(bloodify.spotify.REDIRECT.clone())) }
+        note(mut v, "p3", "3. Copia aquí el «Client ID» de la aplicación. El «Client secret» no hace falta: no lo pegues en ningún sitio.")
+        let look = v.style(bloodify.kit.field_look(18.0))
+        v.row("id_row", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            v.field("client", "Client ID", a.acc.client_id, ui.FieldSpec { w: .Fixed { pt: 380.0 }, h: .Fixed { pt: 44.0 }, style: look }) { move s => .ClientId(s) }
+        }
+    }
+    connect_card(a, mut v)
+}
+
+fn settings(a: bloodify.app.App, mut v: ui.View<bloodify.app.Msg>) {
+    let value = v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Right), color: .Some(bloodify.kit.muted()) })
+    account(a, mut v)
+    section(mut v, "folders_h", "Carpetas de música")
+    for i in 0..a.lib.folders.len() {
+        v.row_ix(i, ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            bloodify.kit.one_line(mut v, "path", a.lib.folders[i], 14.0, ui.FACE_REGULAR, bloodify.kit.white())
+            bloodify.kit.icon(mut v, "drop", bloodify.kit.TRASH, "Dejar de usar esta carpeta", 13.0, bloodify.kit.muted(), .DropFolder(i))
+        }
+    }
+    v.row("folder_buttons", ui.Box { gap: 8.0 }) { mut v =>
+        bloodify.kit.pill(mut v, "pick", "Añadir carpeta", true, .PickFolder)
+        if a.lib.folders.len() > 0 { bloodify.kit.pill(mut v, "rescan", "Volver a escanear", false, .Rescan) }
+    }
+    section(mut v, "eq_h", "Ecualizador")
+    note(mut v, "eq_note", "Solo para la música de tu equipo: el sonido de Spotify va por su cuenta.")
+    v.row("presets", ui.Box { gap: 6.0 }) { mut v =>
+        bloodify.kit.pill(mut v, "on", if a.lib.eq_on { "Activado" } else { "Desactivado" }, a.lib.eq_on, .EqOn)
+        let all = bloodify.eq.presets()
+        for i in 0..all.len() { bloodify.kit.pill(mut v, "p${i}", all[i].name, false, .Preset(i)) }
+    }
+    let gains = a.gains()
+    v.col("bands", ui.Box { gap: 4.0 }) { mut v =>
+        for i in 0..6u64 {
+            v.row_ix(i, ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+                v.text_box("hz", bloodify.eq.NAMES[i], .Fixed { pt: 62.0 }, .Hug, value)
+                bloodify.kit.drag_bar(mut v, "gain", "Banda de ${bloodify.eq.NAMES[i]}", (gains[i] + 6.0) / 12.0, 320.0) { r => .Band(i, r * 12.0 - 6.0) }
+                let tenths = std.f32.round(gains[i] * 10.0)
+                v.text_box("db", "${tenths / 10.0} dB", .Fixed { pt: 66.0 }, .Hug, value)
+            }
+        }
+    }
+}
+
+/// La letra ocupa la página, sobre el color de la carátula. Sigue la canción sin desplazar nada.
+fn lyrics(a: bloodify.app.App, n: Now, h: f32, mut v: ui.View<bloodify.app.Msg>) {
+    let tint = if n.tint == 0 { ui.Color.from_rgb(0x4A3F78, 1.0) } else { ui.Color.mix_srgb(ui.Color.from_rgb(n.tint, 1.0), ui.Color.from_rgb(0x000000, 1.0), 0.35) }
+    let look = v.style(ui.Style { radius: 26.0, bg: .Some(tint), clip_children: true })
+    let lines = if a.remote { a.acc.words.clone() } else { a.lyrics.clone() }
+    v.col("lyrics", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.xy(40.0, 26.0), style: look }) { mut v =>
+        v.row("top", ui.Box { align: .Center }) { mut v =>
+            bloodify.kit.one_line(mut v, "t", "${n.title} · ${n.artist}", 14.0, ui.FACE_SEMIBOLD, bloodify.kit.tone(0.8))
+            bloodify.kit.icon(mut v, "close", bloodify.kit.CLOSE, "Cerrar la letra", 14.0, bloodify.kit.white(), .Back)
+        }
+        if lines.len() > 0 {
+            let at = bloodify.library.line_at(lines, n.pos)
+            let first = if at is .Some(i) && i > 2 { i - 2 } else { 0 }
+            let room = std.num.max(((h - 220.0) / 48.0).to_u64(), 3)
+            for i in first..std.num.min(lines.len(), first + room) {
+                let on = at is .Some(k) && k == i
+                let st = v.style(bloodify.kit.line(26.0, ui.FACE_BOLD, bloodify.kit.tone(if on { 1.0 } else { 0.45 })))
+                v.col_ix(i, ui.Box {}) { mut v => v.text_box("l", if lines[i].text.is_empty() { "♪" } else { lines[i].text }, .Fill, .Hug, st) }
+            }
+        } else if a.remote && !a.acc.words_plain.is_empty() {
+            v.scroll("plain", ui.Box { h: .Fill, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: BAR_ROOM } }) { mut v =>
+                v.text_box("t", a.acc.words_plain, .Fill, .Hug, v.style(bloodify.kit.line(20.0, ui.FACE_SEMIBOLD, bloodify.kit.white())))
+            }
+        } else {
+            let st = v.style(bloodify.kit.line(20.0, ui.FACE_BOLD, bloodify.kit.white()))
+            v.text_box("none", if a.remote { "No se ha encontrado la letra de esta canción." } else { "Sin letra. BLOODIFY lee archivos .lrc con el mismo nombre que la canción." }, .Fill, .Hug, st)
+        }
+    }
+}
+
+fn page(a: bloodify.app.App, w: f32, mut v: ui.View<bloodify.app.Msg>) {
+    v.scroll("content", ui.Box { h: .Fill, gap: 10.0, pad: ui.Insets { left: 4.0, top: 4.0, right: 12.0, bottom: BAR_ROOM } }) { mut v =>
+        match a.page {
+            .Home => {
+                page_title(a, mut v)
+                home(a, w, mut v)
+            }
+            .Search => search(a, w, mut v)
+            .Online => online(a, w, mut v)
+            .Recent => {
+                page_title(a, mut v)
+                recent(a, mut v)
+            }
+            .Settings => {
+                page_title(a, mut v)
+                settings(a, mut v)
+            }
+            _ => local(a, w, mut v)
+        }
+    }
+}
+
+// --- Panel derecho ---
+
+fn small_song(mut v: ui.View<bloodify.app.Msg>, ix: u64, image: ui.ImageId, title: str, artist: str, drop: Option<u64>) {
+    v.row_ix(ix, ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+        bloodify.kit.cover(mut v, "art", image, 40.0, 8.0, bloodify.kit.NOTE)
+        v.col("names", ui.Box {}) { mut v =>
+            bloodify.kit.one_line(mut v, "t", title, 14.0, ui.FACE_SEMIBOLD, bloodify.kit.white())
+            bloodify.kit.one_line(mut v, "a", artist, 12.5, ui.FACE_REGULAR, bloodify.kit.muted())
+        }
+        if drop is .Some(i) { bloodify.kit.icon(mut v, "x", bloodify.kit.CLOSE, "Quitar de la cola", 11.0, bloodify.kit.muted(), .Unqueue(i)) }
+    }
+}
+
+fn inspector(a: bloodify.app.App, mut v: ui.View<bloodify.app.Msg>) {
+    let look = v.style(bloodify.kit.panel_look())
+    v.col("panel", ui.Box { w: .Fixed { pt: SIDE }, h: .Fill, gap: 10.0, pad: ui.Insets { left: 18.0, top: 14.0, right: 12.0, bottom: 0.0 }, style: look }) { mut v =>
+        v.row("top", ui.Box { align: .Center }) { mut v =>
+            v.text("h", if a.panel is .Queue { "A continuación" } else { "Dónde suena" }, v.style(bloodify.kit.line(17.0, ui.FACE_BOLD, bloodify.kit.white())))
+            v.describe_heading()
+            v.space()
+            bloodify.kit.icon(mut v, "close", bloodify.kit.CLOSE, "Cerrar el panel", 12.0, bloodify.kit.muted(), .Show(a.panel))
+        }
+        v.scroll("list", ui.Box { h: .Fill, gap: 10.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 14.0 } }) { mut v =>
+            if a.panel is .Devices {
+                if a.acc.devices.len() == 0 {
+                    note(mut v, "none", "Spotify no ve ningún dispositivo. Abre su app en este equipo o en el móvil.")
+                    v.row("open", ui.Box { gap: 6.0 }) { mut v => bloodify.kit.pill(mut v, "launch", "Abrir Spotify", true, .Launch("spotify:")) }
+                }
+                for i in 0..a.acc.devices.len() {
+                    let d = a.acc.devices[i]
+                    shelf_row(mut v, i, ui.ImageId.none(), bloodify.kit.DEVICES, false, if d.id == a.acc.own_device { "Este equipo (BLOODIFY)" } else { d.name }, if d.active { "Sonando aquí" } else { "Pasar aquí la música" }, d.active, .UseDevice(d.id.clone()))
+                }
+            } else if a.remote {
+                for i in 0..a.acc.queue.len() {
+                    let t = a.acc.queue[i]
+                    small_song(mut v, i, pic(a, t.small, bloodify.app.SMALL), t.title, t.artist, .None)
+                }
+                if a.acc.queue.len() == 0 { note(mut v, "none", "No hay nada en la cola.") }
+            } else {
+                for i in 0..a.queue.manual.len() {
+                    if a.lib.find(a.queue.manual[i].id) is .Some(s) { small_song(mut v, i, local_art(a, s.artist, s.album), s.title, s.artist, .Some(i)) }
+                }
+                let next = a.queue.upcoming(30)
+                let songs = a.lib.pick([x.id for x in next])
+                for i in 0..songs.len() { small_song(mut v, 1000 + i, local_art(a, songs[i].artist, songs[i].album), songs[i].title, songs[i].artist, .None) }
+                if songs.len() == 0 && a.queue.manual.len() == 0 { note(mut v, "none", "No hay nada en la cola.") }
+            }
+        }
+    }
+}
+
+// --- Reproductor ---
+
+fn player(a: bloodify.app.App, n: Now, w: f32, mut v: ui.View<bloodify.app.Msg>) {
+    let look = v.style(ui.Style { corners: .Capsule, bg: .Some(ui.Color.from_rgb(0x191826, 1.0)), border_w: 1.0, border: .Some(bloodify.kit.tone(0.16)), shadow_blur: 28.0, shadow_dy: 8.0, shadow_alpha: 0.45 })
+    let time = v.style(ui.Style { font: ui.Font.aligned(12.5, ui.FACE_REGULAR, .Center), color: .Some(bloodify.kit.muted()) })
+    let wide = w >= 760.0
+    // Con la ventana estrecha solo queda lo imprescindible.
+    let tight = w < 600.0
+    let left = if wide { 236.0 } else if tight { 150.0 } else { 190.0 }
+    let right = if wide { 266.0 } else { 108.0 }
+    let mid = std.f32.max(w - left - right - 58.0, 130.0)
+    v.row("player", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: BAR }, align: .Center, gap: 8.0, pad: ui.Insets.xy(20.0, 0.0), style: look }) { mut v =>
+        v.row("song", ui.Box { w: .Fixed { pt: left }, align: .Center, gap: 10.0 }) { mut v =>
+            bloodify.kit.cover(mut v, "art", n.image, 50.0, 10.0, bloodify.kit.NOTE)
+            v.col("names", ui.Box {}) { mut v =>
+                bloodify.kit.one_line(mut v, "title", n.title, 14.5, ui.FACE_SEMIBOLD, bloodify.kit.white())
+                bloodify.kit.one_line(mut v, "artist", n.artist, 12.5, ui.FACE_REGULAR, bloodify.kit.muted())
+            }
+            if n.liked is .Some(on) && !tight {
+                bloodify.kit.icon(mut v, "like", if on { bloodify.kit.HEART_FULL } else { bloodify.kit.HEART }, if on { "Quitar de favoritas" } else { "Añadir a favoritas" }, 15.0, if on { bloodify.kit.pink() } else { bloodify.kit.muted() }, n.like.clone())
+            }
+        }
+        v.col("mid", ui.Box { w: .Fixed { pt: mid }, align: .Center, gap: 0.0 }) { mut v =>
+            v.row("controls", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                let (mix, mix_name) = if a.remote {
+                    if a.acc.player.shuffle { (bloodify.kit.accent(), "Aleatorio") } else { (bloodify.kit.muted(), "Aleatorio desactivado") }
+                } else {
+                    match a.queue.shuffle {
+                        .Off => (bloodify.kit.muted(), "Aleatorio desactivado")
+                        .Random => (bloodify.kit.accent(), "Aleatorio")
+                        .Balanced => (bloodify.kit.pink(), "Aleatorio equilibrado")
+                    }
+                }
+                if !tight { bloodify.kit.icon(mut v, "shuffle", bloodify.kit.SHUFFLE, mix_name, 15.0, mix, .Shuffle) }
+                bloodify.kit.icon(mut v, "prev", bloodify.kit.PREV, "Anterior", 16.0, bloodify.kit.white(), .Previous)
+                bloodify.kit.play_button(mut v, "play", n.playing, if n.playing { "Pausar" } else { "Reproducir" }, 38.0, .PlayPause)
+                bloodify.kit.icon(mut v, "next", bloodify.kit.NEXT, "Siguiente", 16.0, bloodify.kit.white(), .Next)
+                let again: u64 = if a.remote {
+                    if a.acc.player.repeat == "track" { 2 } else if a.acc.player.repeat == "context" { 1 } else { 0 }
+                } else {
+                    match a.queue.repeat { .Off => 0, .All => 1, .One => 2 }
+                }
+                if !tight { bloodify.kit.icon(mut v, "repeat", if again == 2 { bloodify.kit.REPEAT_ONE } else { bloodify.kit.REPEAT }, if again == 0 { "Repetición desactivada" } else if again == 1 { "Repetir todo" } else { "Repetir una" }, 15.0, if again == 0 { bloodify.kit.muted() } else { bloodify.kit.accent() }, .Repeat) }
+            }
+            v.row("line", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                v.text_box("pos", bloodify.app.clock(n.pos), .Fixed { pt: 44.0 }, .Hug, time)
+                bloodify.kit.drag_bar(mut v, "seek", "Posición de la canción", if n.dur > 0 { n.pos.to_f32() / n.dur.to_f32() } else { 0.0 }, mid - 100.0) { r => .Seek(r) }
+                v.text_box("dur", bloodify.app.clock(n.dur), .Fixed { pt: 44.0 }, .Hug, time)
+            }
+        }
+        v.row("extras", ui.Box { w: .Fixed { pt: right }, align: .Center, justify: .End, gap: 2.0 }) { mut v =>
+            if wide {
+                v.text("vol_icon", bloodify.kit.VOLUME, v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_USER), color: .Some(bloodify.kit.muted()) }))
+                v.decorative()
+                v.spacer("gap", .Fixed { pt: 6.0 }, .Fixed { pt: 1.0 })
+                bloodify.kit.drag_bar(mut v, "volume", "Volumen", n.volume, 84.0) { r => .Volume(r) }
+                v.text_box("pct", "${std.f32.round(n.volume * 100.0).to_u64()} %", .Fixed { pt: 50.0 }, .Hug, time)
+            }
+            bloodify.kit.icon(mut v, "lyrics", bloodify.kit.LYRICS, "Letra", 15.0, tool(a.page is .Lyrics), if a.page is .Lyrics { .Back } else { .Go(.Lyrics) })
+            bloodify.kit.icon(mut v, "queue", bloodify.kit.QUEUE, "Cola", 15.0, tool(a.panel is .Queue), .Show(.Queue))
+            if a.acc.link is .In { bloodify.kit.icon(mut v, "devices", bloodify.kit.DEVICES, "Dispositivos", 15.0, tool(a.panel is .Devices), .Show(.Devices)) }
+        }
+    }
+}
+
+fn tool(on: bool) -> ui.Color { if on { bloodify.kit.accent() } else { bloodify.kit.muted() } }
+
+// --- Avisos ---
+
+fn draft_field(a: bloodify.app.App, mut v: ui.View<bloodify.app.Msg>) {
+    let look = v.style(ui.Style { font: ui.Font { line_height: 19.0, trim_line_height: false, ..ui.Font.sized(13.0, ui.FACE_REGULAR) }, pad: ui.Insets.xy(14.0, 6.0), ..bloodify.kit.field_look(14.0) })
+    v.field("draft", "Nombre de la playlist", a.draft, ui.FieldSpec { w: .Fixed { pt: 190.0 }, h: .Fixed { pt: 33.0 }, style: look }) { move s => .Draft(s) }
+}
+
+/// Avisos, progreso del escaneo y elección de playlist, sobre la página.
+fn banner(a: bloodify.app.App, mut v: ui.View<bloodify.app.Msg>) {
+    let bar = v.style(ui.Style { bg: .Some(bloodify.kit.tone(0.1)), radius: 16.0, pad: ui.Insets.xy(14.0, 8.0), border_w: 1.0, border: .Some(bloodify.kit.tone(0.1)) })
+    let words = v.style(bloodify.kit.line(13.5, ui.FACE_REGULAR, bloodify.kit.white()))
+    let linked = a.acc.link is .In
+    if a.scan_total > 0 {
+        v.row("scan", ui.Box { style: bar }) { mut v => v.text("t", "Leyendo etiquetas: ${a.scanned} de ${a.scan_total}", words) }
+    }
+    if a.adding is .Some(_) {
+        v.row("adding", ui.Box { align: .Center, gap: 8.0, style: bar }) { mut v =>
+            v.text("t", "Añadir a", words)
+            for i in 0..std.num.min(a.lib.playlists.len(), 4) { bloodify.kit.pill(mut v, "p${i}", a.lib.playlists[i].name, false, .AddTo(i)) }
+            draft_field(a, mut v)
+            bloodify.kit.pill(mut v, "create", "Crear", true, .NewPlaylist)
+            v.space()
+            bloodify.kit.icon(mut v, "cancel", bloodify.kit.CLOSE, "Cancelar", 12.0, bloodify.kit.muted(), .Adding(.None))
+        }
+    }
+    if !a.adding_uri.is_empty() {
+        let own = a.acc.own()
+        v.row("adding_online", ui.Box { align: .Center, gap: 8.0, style: bar }) { mut v =>
+            v.text("t", "Añadir a", words)
+            for i in 0..std.num.min(own.len(), 4) { bloodify.kit.pill(mut v, "p${i}", own[i].name, false, .AddOnline(own[i].id.clone())) }
+            draft_field(a, mut v)
+            bloodify.kit.pill(mut v, "create", "Crear", true, .NewOnline)
+            v.space()
+            bloodify.kit.icon(mut v, "cancel", bloodify.kit.CLOSE, "Cancelar", 12.0, bloodify.kit.muted(), .AddingTrack(""))
+        }
+    }
+    if a.creating {
+        v.row("creating", ui.Box { align: .Center, gap: 8.0, style: bar }) { mut v =>
+            v.text("t", "Playlist nueva", words)
+            draft_field(a, mut v)
+            if linked { bloodify.kit.pill(mut v, "online", "Crear en Spotify", true, .NewOnline) }
+            bloodify.kit.pill(mut v, "local", if linked { "Crear en tu equipo" } else { "Crear" }, !linked, .NewPlaylist)
+            v.space()
+            bloodify.kit.icon(mut v, "cancel", bloodify.kit.CLOSE, "Cancelar", 12.0, bloodify.kit.muted(), .Creating(false))
+        }
+    }
+    if linked && a.acc.here.needs_help() && !(a.page is .Settings) {
+        v.row("allow", ui.Box { align: .Center, gap: 8.0, style: bar }) { mut v =>
+            bloodify.kit.one_line(mut v, "t", "Falta un paso para que Spotify suene en este equipo.", 13.5, ui.FACE_REGULAR, bloodify.kit.white())
+            bloodify.kit.pill(mut v, "go", "Ver qué falta", true, .Go(.Settings))
+        }
+    }
+    if a.acc.need_app {
+        v.row("need_app", ui.Box { align: .Center, gap: 8.0, style: bar }) { mut v =>
+            bloodify.kit.one_line(mut v, "t", "No hay ningún dispositivo listo. Abre la app oficial de Spotify y vuelve a darle a reproducir.", 13.5, ui.FACE_REGULAR, bloodify.kit.white())
+            bloodify.kit.pill(mut v, "launch", "Abrir Spotify", true, .Launch("spotify:"))
+        }
+    }
+    if !a.notice.is_empty() {
+        v.row("notice", ui.Box { align: .Center, gap: 8.0, style: bar }) { mut v =>
+            bloodify.kit.one_line(mut v, "t", a.notice, 13.5, ui.FACE_REGULAR, bloodify.kit.white())
+            v.describe_live_polite()
+            bloodify.kit.icon(mut v, "close", bloodify.kit.CLOSE, "Cerrar el aviso", 12.0, bloodify.kit.muted(), .CloseNotice)
+        }
+    }
+}
+
+fn search_bar(a: bloodify.app.App, w: f32, mut v: ui.View<bloodify.app.Msg>) {
+    let look = v.style(bloodify.kit.field_look(44.0))
+    let mark = v.style(ui.Style { font: ui.Font.aligned(15.0, ui.FACE_USER, .Center), color: .Some(bloodify.kit.muted()) })
+    v.row("search_row", ui.Box { justify: .Center, align: .Center }) { mut v =>
+        v.stack("search_box", ui.Box { w: .Fixed { pt: std.f32.min(w, 560.0) }, h: .Fixed { pt: 44.0 } }) { mut v =>
+            v.field("search", if a.acc.link is .In { "Buscar en Spotify" } else { "Buscar en tu música" }, a.query, ui.FieldSpec { h: .Fixed { pt: 44.0 }, style: look }) { move q => .Query(q) }
+            v.row("mark", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(17.0, 0.0) }) { mut v =>
+                v.text_box("i", bloodify.kit.SEARCH, .Fixed { pt: 20.0 }, .Fixed { pt: 20.0 }, mark)
+                v.decorative()
+            }
+        }
+    }
+}
+
+pub fn draw(a: bloodify.app.App, mut v: ui.View<bloodify.app.Msg>) {
+    let n = now_of(a)
+    let vp = v.vp()
+    let open = !(a.panel is .Closed)
+    let w = std.f32.max(vp.w - SIDE - GAP * 3.0 - if open { SIDE + GAP } else { 0.0 }, 300.0)
+    let sky = v.style(ui.Style { gradient: .Some(ui.Gradient { from: bloodify.kit.bg_top(), to: bloodify.kit.bg_bottom(), vertical: true }) })
+    v.key(.Space, ui.Mods {}, .PlayPause)
+    v.key(.Right, ui.Mods { cmd: true }, .Next)
+    v.key(.Left, ui.Mods { cmd: true }, .Previous)
+    v.stack("root", ui.Box { h: .Fill, style: sky }) { mut v =>
+        if n.tint != 0 {
+            // Resplandor con el color de la carátula, como el de Mystify.
+            let glow = v.style(ui.Style { gradient: .Some(ui.Gradient { from: ui.Color.from_rgb(n.tint, 0.34), to: ui.Color.from_rgb(n.tint, 0.0), vertical: true }) })
+            v.rect("glow", ui.Box { w: .Fixed { pt: vp.w }, h: .Fixed { pt: vp.h * 0.62 }, style: glow })
+        }
+        v.row("body", ui.Box { h: .Fill, gap: GAP, pad: ui.Insets.all(GAP) }) { mut v =>
+            shelf(a, mut v)
+            v.col("center", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+                search_bar(a, w, mut v)
+                banner(a, mut v)
+                if a.page is .Lyrics { lyrics(a, n, vp.h, mut v) } else { page(a, w - 16.0, mut v) }
+            }
+            if open { inspector(a, mut v) }
+        }
+        v.col("dock", ui.Box { h: .Fill, justify: .End, pad: ui.Insets { left: SIDE + GAP * 2.0, top: 0.0, right: GAP, bottom: GAP } }) { mut v =>
+            player(a, n, std.f32.min(w, 980.0), mut v)
+        }
+    }
+}

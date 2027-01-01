@@ -1,0 +1,499 @@
+/// BLOODIFY: ventana, bucle principal y todo lo que toca audio, disco y carátulas.
+namespace bloodify
+
+const COVER_SIDE: u64 = 256
+/// Más álbumes que estos se quedan con la carátula dibujada, para no llenar la memoria gráfica.
+const MAX_COVERS: u64 = 400
+/// Imágenes de Spotify en memoria y descargas a la vez. La ventana admite 1024 en total.
+const MAX_PICS: u64 = 560
+/// A partir de estas se sueltan las que la página actual no usa.
+const KEEP_PICS: u64 = 200
+const PIC_LOADS: u64 = 6
+/// Cuánto espera antes de descansar al minimizarla, o al quedar detrás de un juego.
+const NAP_MINIMIZED_NS: u64 = 1500000000
+const NAP_GAME_NS: u64 = 15000000000
+const PIC_CHECK_NS: u64 = 300000000
+/// Tiempo que cada vuelta dedica a leer etiquetas antes de volver a atender la ventana.
+const SCAN_SLICE_NS: u64 = 10000000
+const PROGRESS_EVERY_NS: u64 = 150000000
+const SAVE_AFTER_NS: u64 = 1500000000
+
+/// Lo que el bucle necesita recordar y la interfaz no.
+struct Work {
+    file: str
+    paths: Vec<str> = []
+    at: u64 = 0
+    found: Vec<bloodify.library.Song> = []
+    scanning: bool = false
+    progress_at: u64 = 0
+    next_cover: u64 = 0
+    save_due: Option<u64> = .None
+    /// Frecuencia para la que se calculó el ecualizador.
+    rate: u64 = 48000
+    session: str = ""
+    /// Carpeta de Soloist, con su clave y su caché.
+    soloist: str = ""
+    playing_here: bool = false
+    words_server: str = "https://lrclib.net"
+    /// Con un servidor de pruebas, el permiso se pide sin navegador.
+    testing: bool = false
+    loads: Map<i64, (str, u32)> = Map.new()
+    pics_at: u64 = 0
+    tick: u64 = 0
+    /// Sin ventana de verdad: no se cargan imágenes.
+    napping: bool = false
+}
+
+/// Color medio de una imagen RGBA, como 0xRRGGBB.
+fn mean(px: [u8]) -> u32 {
+    let r: u64 = 0
+    let g: u64 = 0
+    let b: u64 = 0
+    let n: u64 = 0
+    let i: u64 = 0
+    while i + 3 < px.len() {
+        r += px[i].to_u64()
+        g += px[i + 1].to_u64()
+        b += px[i + 2].to_u64()
+        n += 1
+        i += 148
+    }
+    if n == 0 { return 0 }
+    ((r / n) * 65536 + (g / n) * 256 + b / n).to_u32()
+}
+
+/// Prepara un escaneo. Salvo con `reread`, solo se leerán las etiquetas de archivos nuevos.
+/// Si una carpeta no está disponible (un disco desconectado), conserva
+/// las canciones que ya se conocían de ella.
+fn Work.begin_scan(mut w: Work, mut a: bloodify.app.App, reread: bool) needs { std.sys.Fs } {
+    w.paths = []
+    w.found = []
+    w.at = 0
+    w.scanning = true
+    let known: Map<u64, u64> = Map.new()
+    if !reread { for i in 0..a.lib.songs.len() { known.insert(a.lib.songs[i].id, i) } }
+    for folder in a.lib.folders {
+        if std.sys.Fs.exists(folder) ?? false {
+            for p in bloodify.library.collect(folder) {
+                if known.get_cloned(bloodify.library.id_of(p)) is .Some(i) {
+                    w.found.push(a.lib.songs[i].clone())
+                } else {
+                    w.paths.push(p.clone())
+                }
+            }
+        } else {
+            let root = "${std.text.lower(folder.replace("\\", "/"))}/"
+            for s in a.lib.songs {
+                if std.text.lower(s.path.replace("\\", "/")).starts_with(root) { w.found.push(s.clone()) }
+            }
+            a.notice = "No se encuentra la carpeta ${folder}. Sus canciones se conservan."
+        }
+    }
+    a.scan_total = w.paths.len()
+    a.scanned = 0
+}
+
+/// Lee unas pocas etiquetas por vuelta para que la ventana siga respondiendo. Devuelve si toca
+/// dibujar el progreso.
+fn Work.scan_some(mut w: Work, mut a: bloodify.app.App) -> bool needs { bloodify.audio.Native, std.sys.Clock } {
+    let stop = std.sys.Clock.now() + SCAN_SLICE_NS
+    while w.at < w.paths.len() && std.sys.Clock.now() < stop {
+        let path = w.paths[w.at].clone()
+        w.found.push(bloodify.library.describe(path, bloodify.audio.read_tags(path)))
+        w.at += 1
+    }
+    a.scanned = w.at
+    if w.at == w.paths.len() {
+        w.scanning = false
+        a.scan_total = 0
+        a.lib.set_songs(std.mem.take(mut w.found))
+        a.reload()
+        a.todo.save = true
+        w.next_cover = 0
+        return true
+    }
+    let now = std.sys.Clock.now()
+    if now < w.progress_at { return false }
+    w.progress_at = now + PROGRESS_EVERY_NS
+    true
+}
+
+/// Al cerrar a medio escaneo, conserva lo leído junto a lo que ya se conocía.
+fn Work.keep_partial(mut w: Work, mut a: bloodify.app.App) {
+    if !w.scanning { return }
+    let all = std.mem.take(mut w.found)
+    for s in a.lib.songs { all.push(s.clone()) }
+    a.lib.set_songs(all)
+}
+
+/// Hace lo que la interfaz ha pedido. Devuelve si hay que volver a dibujar.
+fn Work.turn(mut w: Work, mut a: bloodify.app.App) -> bool needs { bloodify.audio.Native, std.sys.Fs, std.sys.Clock } {
+    let changed = false
+    let rate = std.num.max(bloodify.audio.Native.rate(), 0).to_u64()
+    if rate > 0 && rate != w.rate {
+        w.rate = rate
+        a.todo.sound = true
+    }
+    if a.todo.sound {
+        a.todo.sound = false
+        let gains = a.gains()
+        let hz = w.rate.to_f64()
+        bloodify.audio.Native.volume(a.lib.volume)
+        bloodify.audio.Native.eq(if a.lib.eq_on { 1 } else { 0 }, bloodify.eq.headroom(gains, hz), bloodify.eq.coefficients(gains, hz).view_of())
+    }
+    if a.todo.open {
+        a.todo.open = false
+        if a.now is .Some(s) {
+            let path = s.path.clone()
+            a.lyrics = bloodify.library.lyrics_for(path)
+            let _ = bloodify.audio.Native.open(std.bytes.of_str(path), 0, 1)
+        }
+        changed = true
+    }
+    if a.todo.play is .Some(on) {
+        a.todo.play = .None
+        bloodify.audio.Native.play(if on { 1 } else { 0 })
+    }
+    if a.todo.seek is .Some(ms) {
+        a.todo.seek = .None
+        bloodify.audio.Native.seek(ms.to_i64())
+    }
+    if a.todo.pick {
+        a.todo.pick = false
+        if bloodify.audio.pick_folder() is .Some(path) {
+            a.lib.add_folder(path)
+            a.todo.rescan = true
+        }
+        changed = true
+    }
+    if a.todo.rescan {
+        a.todo.rescan = false
+        let reread = a.todo.reread
+        a.todo.reread = false
+        w.begin_scan(mut a, reread)
+        changed = true
+    }
+    if w.scanning && w.scan_some(mut a) { changed = true }
+    let now = std.sys.Clock.now()
+    if a.todo.save {
+        a.todo.save = false
+        w.save_due = .Some(now + SAVE_AFTER_NS)
+    }
+    if w.save_due is .Some(due) && now >= due {
+        w.save_due = .None
+        w.save(mut a)
+        changed = true
+    }
+    let pos = std.num.max(bloodify.audio.Native.position(), 0).to_u64()
+    let dur = std.num.max(bloodify.audio.Native.duration(), 0).to_u64()
+    if a.heard(bloodify.audio.state(), pos, dur) { changed = true }
+    changed
+}
+
+fn Work.save(w: Work, mut a: bloodify.app.App) needs { std.sys.Fs } {
+    a.lib.save(w.file) catch {
+        std.sys.IoError { .. } => { a.notice = "No se ha podido guardar la biblioteca en ${w.file}." }
+    }
+}
+
+/// Carga la siguiente carátula que falte, una por vuelta.
+fn Work.cover(mut w: Work, mut a: bloodify.app.App, mut sh: ui.Window) -> bool needs { bloodify.audio.Native, ui.WindowHost } {
+    while w.next_cover < a.albums.len() && a.covers.len() < MAX_COVERS {
+        let i = w.next_cover
+        w.next_cover += 1
+        let key = bloodify.app.album_key(a.albums[i].artist, a.albums[i].name)
+        if !a.covers.contains(key) {
+            let path = a.albums[i].cover.clone()
+            if bloodify.audio.read_cover(path, COVER_SIDE) is .Some(px) {
+                a.tints.insert(key, mean(px.view_of()))
+                a.covers.insert(key, sh.upload_image(px.view_of(), COVER_SIDE, COVER_SIDE))
+                return true
+            }
+            a.covers.insert(key, ui.ImageId.none())
+            return false
+        }
+    }
+    false
+}
+
+/// Empieza la autorización: abre el navegador y espera su vuelta en este equipo.
+fn Work.begin_login(w: Work, mut a: bloodify.app.App) needs { bloodify.net.Native } {
+    a.acc.verifier = bloodify.net.token(64)
+    a.acc.state = bloodify.net.token(24)
+    let reto = bloodify.net.challenge(a.acc.verifier)
+    if a.acc.verifier.is_empty() || a.acc.state.is_empty() || reto.is_empty() || bloodify.net.Native.login_listen(bloodify.spotify.PORT) != 0 {
+        a.notice = "Otro programa usa el puerto ${bloodify.spotify.PORT}. Ciérralo y vuelve a intentarlo."
+        return
+    }
+    let url = bloodify.spotify.authorize_url(a.acc.accounts, a.acc.client_id, reto, a.acc.state)
+    a.acc.link = .Browser
+    if w.testing {
+        let _ = bloodify.net.send(bloodify.spotify.Http { method: "GET", url }, 0)
+    } else if bloodify.net.Native.open_url(std.bytes.of_str(url)) != 0 {
+        a.acc.link = a.acc.before_login()
+        bloodify.net.Native.login_cancel()
+        a.notice = "No se ha podido abrir el navegador."
+    }
+}
+
+/// Mantiene en marcha Soloist, que es quien pone el sonido de Spotify, mientras haya cuenta.
+fn Work.player(mut w: Work, mut a: bloodify.app.App) -> bool needs { bloodify.net.Native } {
+    let changed = false
+    let dir = std.bytes.of_str(w.soloist)
+    while bloodify.net.player_event() is .Some(line) {
+        a.acc.heard_here(line)
+        changed = true
+    }
+    if a.todo.key {
+        a.todo.key = false
+        if bloodify.net.Native.player_key(dir) != 0 { a.notice = "No se ha podido abrir Soloist." }
+        changed = true
+    }
+    if a.todo.folder {
+        a.todo.folder = false
+        let _ = bloodify.net.Native.player_folder(dir)
+    }
+    let alive = !(a.acc.link is .Out) && a.acc.here is .Starting | .Unpaired | .Ready
+    if w.playing_here && !alive {
+        bloodify.net.Native.player_stop()
+        w.playing_here = false
+        a.acc.own_device = ""
+    }
+    if a.acc.link is .In && !w.playing_here && a.acc.here is .Off {
+        let started = bloodify.net.Native.player_start(dir, (a.lib.volume * 100.0).to_u32())
+        w.playing_here = started == 0
+        match started {
+            0 => a.acc.starting()
+            -1 => a.acc.here = .NoPlayer
+            _ => a.acc.here = .Failed
+        }
+        changed = true
+    }
+    changed
+}
+
+/// Todo lo que va y viene de Spotify. Devuelve si hay que volver a dibujar.
+fn Work.online(mut w: Work, mut a: bloodify.app.App, mut sh: ui.Window) -> bool needs { bloodify.net.Native, ui.WindowHost, std.sys.Fs, std.sys.Clock } {
+    let changed = false
+    a.acc.now = std.sys.Clock.now()
+    if a.todo.link {
+        a.todo.link = false
+        w.begin_login(mut a)
+        changed = true
+    }
+    if a.todo.unlink {
+        a.todo.unlink = false
+        bloodify.net.Native.login_cancel()
+    }
+    if !a.todo.launch.is_empty() {
+        let to = std.mem.take(mut a.todo.launch)
+        if bloodify.net.Native.open_url(std.bytes.of_str(to)) != 0 { a.notice = "No se ha podido abrir ${to}." }
+        changed = true
+    }
+    if !a.todo.copy.is_empty() { let _ = sh.clipboard_write(std.mem.take(mut a.todo.copy)) }
+    if a.acc.link is .Browser && !a.acc.state.is_empty() {
+        match bloodify.net.login() {
+            .Waiting => {}
+            .Failed => {
+                a.acc.link = a.acc.before_login()
+                a.acc.state = ""
+                a.notice = "No ha llegado la autorización de Spotify."
+                changed = true
+            }
+            .Back(query) => {
+                a.acc.returned(query)
+                changed = true
+            }
+        }
+    }
+    if w.player(mut a) { changed = true }
+    if a.page is .Lyrics && a.remote { a.acc.look_words(w.words_server) }
+    for o in a.acc.take() {
+        let id = bloodify.net.send(o.http, 0)
+        a.acc.sent(id, o.clone())
+        if id < 0 { let _ = a.acc.receive(id, 0, 0, "") }
+    }
+    for _ in 0..8u64 {
+        let .Some(got) = bloodify.net.next() else { break }
+        if w.loads.remove(got.id) is .Some(want) {
+            if w.napping { continue }
+            let (url, side) = want
+            let px = got.body.view_of()
+            let ok = got.status == 200 && px.len() == side.to_u64() * side.to_u64() * 4
+            let image = if ok { sh.upload_image(px, side.to_u64(), side.to_u64()) } else { ui.ImageId.none() }
+            a.pics.insert(bloodify.app.pic_key(url, side), bloodify.app.Pic { image, tint: if ok { mean(px) } else { 0 } })
+            // Sin esperar a la siguiente revisión, para que la página se llene de golpe.
+            a.acc.fresh = true
+        } else {
+            let _ = a.acc.receive(got.id, got.status, got.retry_after, std.text.from_utf8(got.body) ?? "")
+        }
+        changed = true
+    }
+    if a.acc.session_changed {
+        a.acc.session_changed = false
+        if !bloodify.net.keep_session(w.session, a.acc.refresh) { a.notice = "No se ha podido guardar la sesión: habrá que volver a conectar al abrir la app." }
+    }
+    if changed { a.sync() }
+    if a.acc.fresh || a.acc.now >= w.pics_at {
+        a.acc.fresh = false
+        w.pics_at = a.acc.now + PIC_CHECK_NS
+        w.pictures(mut a, mut sh)
+    }
+    // La letra sigue la música de cerca; a la barra le basta un paso por segundo.
+    let step = a.acc.position() / (if a.page is .Lyrics { 250 } else { 1000 })
+    if a.remote && a.acc.player.playing && step != w.tick {
+        w.tick = step
+        changed = true
+    }
+    changed
+}
+
+/// Pide las imágenes que faltan y suelta las que ya no se usan cuando hay demasiadas.
+fn Work.pictures(mut w: Work, mut a: bloodify.app.App, mut sh: ui.Window) needs { bloodify.net.Native, ui.WindowHost } {
+    if w.napping || (a.acc.link is .Out && a.pics.len() == 0) { return }
+    let wanted = a.wanted(MAX_PICS)
+    if a.pics.len() > KEEP_PICS {
+        let keep: Set<str> = Set.new()
+        for (url, side) in wanted { keep.insert(bloodify.app.pic_key(url, side)) }
+        for key in a.pics.keys() {
+            if !keep.contains(key) && a.pics.remove(key) is .Some(p) { sh.release_image(p.image) }
+        }
+    }
+    for (url, side) in wanted {
+        if w.loads.len() >= PIC_LOADS { break }
+        let key = bloodify.app.pic_key(url, side)
+        if a.pics.contains(key) { continue }
+        let flying = false
+        for k in w.loads.keys() { if w.loads.get_cloned(k) is .Some(x) && x.0 == url && x.1 == side { flying = true } }
+        if flying { continue }
+        let id = bloodify.net.send(bloodify.spotify.Http { method: "GET", url: url.clone() }, side)
+        if id >= 0 { w.loads.insert(id, (url.clone(), side)) }
+    }
+}
+
+fn open_window(hidden: bool) -> ui.Window needs { ui.WindowHost, bloodify.net.Native } {
+    let sh = ui.Window.open(1240.0, 780.0, "BLOODIFY", .Dark, ui.SurfaceMode.Standard { start_hidden: hidden })
+    bloodify.net.Native.window_icon()
+    let _ = sh.set_min_size(820.0, 560.0)
+    if !sh.font(ui.FACE_USER, "Segoe Fluent Icons", 0) { let _ = sh.font(ui.FACE_USER, "Segoe MDL2 Assets", 0) }
+    sh
+}
+
+/// Cierra la ventana y todo lo que ocupa en la tarjeta gráfica mientras nadie la mira. La música,
+/// la cola y la cuenta siguen. Devuelve si hay que volver a abrirla; si no, es que se ha cerrado.
+fn Work.nap(mut w: Work, mut a: bloodify.app.App, mut sh: ui.Window) -> bool needs { ui.WindowHost, bloodify.audio.Native, bloodify.net.Native, std.sys.Fs, std.sys.Clock } {
+    sh.close()
+    a.pics = Map.new()
+    a.covers = Map.new()
+    w.napping = true
+    a.acc.rest(true)
+    let nobody = ui.Window.headless(.Dark)
+    let state: i32 = 0
+    while state == 0 {
+        let _ = w.turn(mut a)
+        let _ = w.online(mut a, mut nobody)
+        // Con música del equipo hay que llegar a tiempo al final de cada canción.
+        state = bloodify.net.Native.nap_wait(if w.scanning { 0 } else if a.is_playing() { 100 } else { 250 })
+    }
+    w.napping = false
+    w.next_cover = 0
+    a.acc.fresh = true
+    a.acc.rest(false)
+    state == 1
+}
+
+fn run() -> u8 needs { ui.WindowHost, bloodify.audio.Native, bloodify.net.Native, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let home = std.sys.Env.var("BLOODIFY_HOME") ?? "${std.sys.Env.var("USERPROFILE") ?? "."}/.bloodify"
+    let _ = try std.sys.Fs.make_dir_all(home)
+    let w = Work { file: "${home}/biblioteca.json", session: "${home}/sesion.bin", soloist: "${home}/soloist" }
+    let a = bloodify.app.App.start(bloodify.library.load(w.file), std.sys.Clock.now())
+    a.hour = bloodify.net.Native.hour().to_u64()
+    a.acc.now = std.sys.Clock.now()
+    let fake = std.sys.Env.var("BLOODIFY_API") ?? ""
+    if fake.starts_with("http://127.0.0.1:") {
+        w.testing = true
+        w.words_server = fake.clone()
+        a.acc.accounts = fake.clone()
+        a.acc.api = "${fake}/v1"
+    }
+    a.acc.resume(bloodify.net.load_session(w.session))
+    // Para revisiones: guarda una imagen de la ventana en esta ruta tras cada cambio.
+    let shot = std.sys.Env.var("BLOODIFY_CAPTURA") ?? ""
+
+    let sh = open_window(false)
+    if !sh.is_open() { return 2 }
+    let scene = ui.Scene.open<bloodify.app.Msg>(2048, 1240.0, 780.0)
+    let events: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+    // Solo para el arrastre de los bordes: al dibujar se usan las medidas reales de Windows.
+    let outline = ui.OutlineText { advance: 8.5 }
+    if a.lib.folders.len() > 0 { a.todo.rescan = true }
+
+    let open = true
+    // Desde cuándo no se ve la ventana, y el último dibujo mientras tanto.
+    let unseen: Option<u64> = .None
+    let drawn: u64 = 0
+    let waking = false
+    while open {
+        let changed = w.turn(mut a)
+        if w.online(mut a, mut sh) { changed = true }
+        if !w.scanning && w.cover(mut a, mut sh) { changed = true }
+        if changed { scene.invalidate() }
+        let now = std.sys.Clock.now()
+        let state = bloodify.net.Native.window_state()
+        if state == 0 { unseen = .None } else if unseen is .None { unseen = .Some(now) }
+        // Detrás de otra ventana basta con un dibujo por segundo.
+        let skip = state != 0 && now < drawn + 1000000000
+        let idle = skip
+        if !skip {
+            let kind = scene.step_host_with(a, mut sh, bloodify.view.draw)
+            idle = kind is ui.engine.FrameKind.Idle
+            if !idle {
+                drawn = now
+                let _ = sh.present(mut scene, kind, scene.wants_frame())
+                if !shot.is_empty() { let _ = sh.screenshot(shot) }
+                if waking {
+                    waking = false
+                    bloodify.net.Native.nap_end()
+                }
+            }
+        }
+        // Sin nada que dibujar ni respuestas que esperar se despierta menos. La entrada no espera.
+        let calm = idle && !changed && a.acc.flying.len() == 0 && w.loads.len() == 0
+        open = {
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 32)
+            sh.poll_inputs_with(if w.scanning { 0 } else if state != 0 { 100 } else if calm { 40 } else { 12 }, mut into, mut scene, mut a, outline, bloodify.view.draw) { mut s, move msg, move cmds =>
+                s.act(move msg)
+                move cmds
+            }
+        }
+        let since = if unseen is .Some(t) { now - t } else { 0 }
+        let rest = (state == 1 && since >= NAP_MINIMIZED_NS) || (state == 3 && since >= NAP_GAME_NS)
+        if open && rest && !waking && bloodify.net.Native.nap_begin() == 0 {
+            open = w.nap(mut a, mut sh)
+            if open {
+                sh = open_window(true)
+                if !sh.is_open() { open = false }
+                bloodify.net.Native.nap_place()
+                sh.set_visible(true)
+                unseen = .None
+                drawn = 0
+                waking = true
+                // La ventana nueva no sabe nada de la anterior: los lectores de pantalla necesitan el árbol entero.
+                scene.a11y = ui.engine.Access.new(2048)
+                scene.invalidate()
+            }
+        }
+    }
+    bloodify.net.Native.nap_end()
+    bloodify.audio.Native.stop()
+    bloodify.net.Native.player_stop()
+    bloodify.net.Native.login_cancel()
+    w.keep_partial(mut a)
+    w.save(mut a)
+    sh.close()
+    0
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, bloodify.audio.Native, bloodify.net.Native, std.sys.Host } { run() }
+}

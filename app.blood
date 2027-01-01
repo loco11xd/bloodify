@@ -1,0 +1,658 @@
+/// Estado de la aplicación y lo que hace cada acción. No toca audio, disco ni ventana: deja
+/// apuntado en `App.todo` lo que hay que hacer y `bloodify.main` lo ejecuta.
+namespace bloodify.app
+
+pub const PAGE_ROWS: u64 = 100
+/// A partir de aquí, "anterior" vuelve al principio de la canción.
+const RESTART_MS: u64 = 3000
+/// Canciones seguidas que pueden fallar antes de parar.
+const MAX_FAILURES: u64 = 3
+
+@derive(Copy, Eq, Show)
+pub enum Page {
+    Home, Search, Settings, Lyrics
+    /// Lo que ha sonado hace poco, en Spotify y aquí.
+    Recent
+    /// Página de la cuenta: `acc.place` dice cuál.
+    Online
+    Albums, Songs, Liked, Playlists, Artists, Artist(u64), Album(u64), Playlist(u64)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Panel { Closed, Queue, Devices }
+
+@derive(Eq, Show)
+pub enum Msg {
+    Go(Page)
+    Query(str)
+    Draft(str)
+    More
+    PlayRow(u64)
+    PlayAll
+    PlayPause
+    Next
+    Previous
+    Shuffle
+    Repeat
+    Seek(f32)
+    Volume(f32)
+    Like(u64)
+    Enqueue(u64)
+    Unqueue(u64)
+    Adding(Option<u64>)
+    AddTo(u64)
+    RemoveRow(u64)
+    NewPlaylist
+    DropPlaylist(u64)
+    Show(Panel)
+    PickFolder
+    Rescan
+    DropFolder(u64)
+    EqOn
+    Band(u64, f32)
+    Preset(u64)
+    CloseNotice
+    Back
+    Forward
+    /// Qué se ve en la biblioteca lateral.
+    Filter(Option<bloodify.spotify.Kind>)
+    Creating(bool)
+    ClientId(str)
+    Link
+    Unlink
+    CancelLink
+    /// Vuelve a intentar que este equipo sea un dispositivo de Spotify.
+    PlayHere
+    SoloistKey
+    SoloistFolder
+    Launch(str)
+    Copy(str)
+    OpenLiked
+    OpenCard(bloodify.spotify.Card)
+    MoreOnline
+    PlayTrack(bloodify.online.List, u64)
+    PlayCard(str)
+    PlayOpen
+    LikeTrack(str)
+    EnqueueTrack(str, str)
+    AddingTrack(str)
+    AddOnline(str)
+    RemoveTrack(u64)
+    NewOnline
+    UseDevice(str)
+}
+
+@derive(Copy)
+pub struct Pic {
+    pub image: ui.ImageId
+    pub tint: u32
+}
+
+/// Un sitio al que se puede volver.
+@derive(Eq, Show)
+pub struct Place {
+    pub page: Page
+    pub place: str = ""
+    pub head: Option<bloodify.spotify.Card> = .None
+    pub query: str = ""
+}
+
+/// Trabajo pendiente con el exterior. Varias órdenes iguales seguidas se funden en una.
+pub struct Todo {
+    pub open: bool = false
+    pub play: Option<bool> = .None
+    pub seek: Option<u64> = .None
+    pub sound: bool = false
+    pub pick: bool = false
+    pub rescan: bool = false
+    /// El escaneo pendiente vuelve a leer también lo que ya se conocía.
+    pub reread: bool = false
+    pub save: bool = false
+    pub link: bool = false
+    pub unlink: bool = false
+    /// Guardar la clave de Soloist, o abrir su carpeta.
+    pub key: bool = false
+    pub folder: bool = false
+    /// Dirección que abrir fuera, o texto que copiar.
+    pub launch: str = ""
+    pub copy: str = ""
+}
+
+pub struct App {
+    pub lib: bloodify.library.Library
+    pub albums: Vec<bloodify.library.Album> = []
+    pub artists: Vec<bloodify.library.Artist> = []
+    pub queue: bloodify.queue.Queue = bloodify.queue.Queue {}
+    pub page: Page = .Home
+    /// Canciones de la página actual.
+    pub rows: Vec<bloodify.library.Song> = []
+    pub shown: u64 = PAGE_ROWS
+    pub query: str = ""
+    pub draft: str = ""
+    pub panel: Panel = .Closed
+    pub now: Option<bloodify.library.Song> = .None
+    pub state: bloodify.audio.State = .Idle
+    pub pos_ms: u64 = 0
+    pub dur_ms: u64 = 0
+    pub lyrics: Vec<bloodify.library.Line> = []
+    pub adding: Option<u64> = .None
+    pub notice: str = ""
+    pub failures: u64 = 0
+    pub covers: Map<u64, ui.ImageId> = Map.new()
+    /// Progreso del escaneo: archivos leídos y totales. Cero cuando no hay ninguno en marcha.
+    pub scanned: u64 = 0
+    pub scan_total: u64 = 0
+    pub todo: Todo = Todo {}
+    pub acc: bloodify.online.Account = bloodify.online.Account {}
+    /// Los controles mandan sobre Spotify y no sobre la música local.
+    pub remote: bool = false
+    pub hour: u64 = 12
+    pub past: Vec<Place> = []
+    pub future: Vec<Place> = []
+    pub filter: Option<bloodify.spotify.Kind> = .None
+    pub creating: bool = false
+    /// Canción de Spotify que se está añadiendo a una playlist.
+    pub adding_uri: str = ""
+    /// Imágenes descargadas, por `pic_key`, y color medio de cada una.
+    pub pics: Map<str, Pic> = Map.new()
+    /// Color medio de las carátulas locales.
+    pub tints: Map<u64, u32> = Map.new()
+}
+
+pub fn App.start(move lib: bloodify.library.Library, seed: u64) -> App {
+    let a = App { lib }
+    a.queue.seed = seed
+    a.todo.sound = true
+    a.acc.client_id = a.lib.client_id.clone()
+    a.reload()
+    a
+}
+
+pub fn album_key(artist: str, album: str) -> u64 { bloodify.library.artist_key("${artist}\n${album}") }
+
+/// Rehace los álbumes y la página después de cambiar las canciones.
+pub fn App.reload(mut a: App) {
+    let open: Option<u64> = if a.page is .Album(i) && i < a.albums.len() { .Some(album_key(a.albums[i].artist, a.albums[i].name)) } else { .None }
+    a.albums = a.lib.albums()
+    let singer = if a.page is .Artist(i) && i < a.artists.len() { a.artists[i].name.clone() } else { "" }
+    a.artists = a.lib.artists()
+    if !singer.is_empty() {
+        a.page = .Artists
+        for i in 0..a.artists.len() { if bloodify.library.artist_key(a.artists[i].name) == bloodify.library.artist_key(singer) { a.page = .Artist(i) } }
+    }
+    // El álbum abierto puede haber cambiado de posición o haber desaparecido.
+    if open is .Some(key) {
+        a.page = .Albums
+        for i in 0..a.albums.len() { if album_key(a.albums[i].artist, a.albums[i].name) == key { a.page = .Album(i) } }
+    }
+    a.refresh()
+}
+
+fn newest_first(ids: Vec<u64>) -> Vec<u64> {
+    let n = ids.len()
+    [ids[n - 1 - i] for i in 0..n]
+}
+
+fn App.refresh(mut a: App) {
+    let none: Vec<bloodify.library.Song> = []
+    a.rows = match a.page {
+        .Songs => a.lib.songs.clone()
+        .Liked => a.lib.pick(newest_first(a.lib.liked))
+        .Recent => a.lib.pick(a.lib.recent)
+        .Search => a.lib.search(a.query)
+        .Artist(i) => if i < a.artists.len() { a.lib.pick(a.artists[i].songs) } else { none }
+        .Album(i) => if i < a.albums.len() { a.lib.pick(a.albums[i].songs) } else { none }
+        .Playlist(i) => if i < a.lib.playlists.len() { a.lib.pick(a.lib.playlists[i].songs) } else { none }
+        _ => none
+    }
+}
+
+fn greeting(hour: u64) -> str { if hour < 6 || hour >= 20 { "Buenas noches" } else if hour < 13 { "Buenos días" } else { "Buenas tardes" } }
+
+pub fn App.title(a: App) -> str {
+    match a.page {
+        .Home => greeting(a.hour)
+        .Lyrics => "Letra"
+        .Online => if a.acc.place == "liked" { "Canciones que te gustan" } else if a.acc.head is .Some(c) { c.name.clone() } else { "" }
+        .Albums => "Álbumes"
+        .Songs => "Canciones"
+        .Liked => "Favoritas"
+        .Recent => "Escuchadas hace poco"
+        .Playlists => "Playlists"
+        .Settings => "Ajustes"
+        .Search => "Resultados"
+        .Artists => "Artistas"
+        .Artist(i) => if i < a.artists.len() { a.artists[i].name.clone() } else { "Artista" }
+        .Album(i) => if i < a.albums.len() { a.albums[i].name.clone() } else { "Álbum" }
+        .Playlist(i) => if i < a.lib.playlists.len() { a.lib.playlists[i].name.clone() } else { "Playlist" }
+    }
+}
+
+fn item_of(s: bloodify.library.Song) -> bloodify.queue.Item {
+    bloodify.queue.Item { id: s.id, artist: bloodify.library.artist_key(s.artist) }
+}
+
+fn App.play_rows(mut a: App, start: u64) {
+    if start >= a.rows.len() { return }
+    let items: Vec<bloodify.queue.Item> = [item_of(s) for s in a.rows]
+    a.queue.play(a.title(), items, start)
+    a.failures = 0
+    a.open_current()
+}
+
+fn App.here(a: App) -> Place { Place { page: a.page, place: a.acc.place.clone(), head: a.acc.head.clone(), query: a.query.clone() } }
+
+/// Apunta la página actual para poder volver.
+fn App.leave_page(mut a: App) {
+    a.past.push(a.here())
+    a.future = []
+}
+
+fn App.show(mut a: App, move to: Place) {
+    a.page = to.page
+    a.notice = ""
+    a.shown = PAGE_ROWS
+    a.adding = .None
+    a.adding_uri = ""
+    // Al volver a la última página de la cuenta, sus canciones siguen cargadas.
+    let kept = a.acc.place == to.place && a.acc.tracks.len() > 0
+    if to.page is .Online && !kept { a.acc.open(to.place, to.head) }
+    if to.page is .Search {
+        a.query = to.query.clone()
+        a.acc.search(a.query)
+    }
+    a.refresh()
+}
+
+fn App.go_online(mut a: App, place: str, move head: Option<bloodify.spotify.Card>) {
+    if a.page is .Online && a.acc.place == place { return }
+    a.leave_page()
+    a.show(Place { page: .Online, place: place.clone(), head })
+}
+
+/// Va a sonar música local: Spotify se calla.
+fn App.use_local(mut a: App) {
+    a.remote = false
+    if a.acc.player.playing { a.acc.pause() }
+}
+
+/// Va a sonar Spotify: la música local se pausa.
+fn App.use_spotify(mut a: App) {
+    a.remote = true
+    if a.state is .Playing | .Loading {
+        a.state = .Paused
+        a.todo.play = .Some(false)
+    }
+}
+
+/// Recoge lo que ha cambiado en la cuenta tras una respuesta.
+pub fn App.sync(mut a: App) {
+    if !a.acc.notice.is_empty() { a.notice = std.mem.take(mut a.acc.notice) }
+    if a.acc.link is .Out { a.remote = false } else if a.acc.player.playing && !a.is_playing() { a.remote = true }
+    if a.acc.link is .Out && a.page is .Online { a.show(Place { page: .Home }) }
+}
+
+/// Pone a sonar lo que marca la cola.
+fn App.open_current(mut a: App) {
+    let .Some(x) = a.queue.current() else { return }
+    let .Some(song) = a.lib.find(x.id) else {
+        // La canción ya no está en la biblioteca.
+        a.skip_failed("Una canción de la cola ya no está en la biblioteca.")
+        return
+    }
+    a.use_local()
+    a.dur_ms = song.duration_ms
+    a.pos_ms = 0
+    a.state = .Loading
+    a.lyrics = []
+    a.lib.remember(song.id)
+    a.now = .Some(song)
+    a.todo.open = true
+    a.todo.play = .None
+    a.todo.seek = .None
+    a.todo.save = true
+    if a.page is .Recent { a.refresh() }
+}
+
+fn App.advance(mut a: App, auto: bool) {
+    if a.queue.next(auto) is .Some(_) {
+        a.open_current()
+    } else {
+        a.state = .Ended
+        a.todo.play = .Some(false)
+    }
+}
+
+/// Pasa a la siguiente tras un fallo y se detiene si fallan varias seguidas.
+fn App.skip_failed(mut a: App, why: str) {
+    a.notice = why.clone()
+    a.failures += 1
+    a.state = .Failed
+    if a.failures < MAX_FAILURES && !(a.queue.repeat is .One) { a.advance(true) }
+}
+
+/// Recibe lo que informa el motor de audio. Devuelve si hay algo nuevo que dibujar.
+pub fn App.heard(mut a: App, state: bloodify.audio.State, pos_ms: u64, dur_ms: u64) -> bool {
+    if a.now is .None { return false }
+    // El motor recuerda "terminada" y "fallo" hasta la siguiente orden: solo cuentan una vez.
+    if a.state is .Ended | .Failed { return false }
+    if state is .Ended {
+        a.advance(true)
+        return true
+    }
+    if state is .Failed {
+        let name = if a.now is .Some(s) { s.title.clone() } else { "" }
+        a.skip_failed("No se puede reproducir «${name}».")
+        return true
+    }
+    if state is .Playing { a.failures = 0 }
+    let changed = !(a.state == state) || a.pos_ms / 250 != pos_ms / 250 || (dur_ms > 0 && a.dur_ms != dur_ms)
+    a.state = state
+    a.pos_ms = pos_ms
+    if dur_ms > 0 { a.dur_ms = dur_ms }
+    changed
+}
+
+pub fn App.is_playing(a: App) -> bool { a.state is .Playing | .Loading }
+
+pub fn App.gains(a: App) -> [f32; 6] {
+    let g: [f32; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for i in 0..6u64 { if i < a.lib.gains.len() { g[i] = bloodify.eq.clamp_gain(a.lib.gains[i]) } }
+    g
+}
+
+pub fn App.act(mut a: App, move msg: Msg) {
+    match move msg {
+        .Go(p) => {
+            if !(p == a.page) { a.leave_page() }
+            a.show(Place { page: p })
+        }
+        .Back => if a.past.len() > 0 {
+            let to = a.past[a.past.len() - 1].clone()
+            a.past.truncate(a.past.len() - 1)
+            a.future.push(a.here())
+            a.show(to)
+        }
+        .Forward => if a.future.len() > 0 {
+            let to = a.future[a.future.len() - 1].clone()
+            a.future.truncate(a.future.len() - 1)
+            a.past.push(a.here())
+            a.show(to)
+        }
+        .Query(q) => {
+            if !(a.page is .Search) { a.leave_page() }
+            a.query = q
+            a.acc.search(a.query)
+            a.page = .Search
+            a.shown = PAGE_ROWS
+            a.refresh()
+        }
+        .Draft(s) => a.draft = s
+        .More => a.shown += PAGE_ROWS
+        .PlayRow(i) => a.play_rows(i)
+        .PlayAll => {
+            let first = if a.queue.shuffle is .Off || a.rows.len() == 0 { 0 } else { a.queue.seed % a.rows.len() }
+            a.play_rows(first)
+        }
+        .PlayPause => {
+            if a.remote {
+                if a.acc.player.playing { a.acc.pause() } else { a.acc.unpause() }
+            } else if a.now is .None {
+                a.play_rows(0)
+            } else if a.state is .Playing | .Loading {
+                a.state = .Paused
+                a.todo.play = .Some(false)
+            } else if a.state is .Paused {
+                a.use_local()
+                a.state = .Playing
+                a.todo.play = .Some(true)
+            } else {
+                a.failures = 0
+                a.open_current()
+            }
+        }
+        .Next => {
+            a.failures = 0
+            if a.remote { a.acc.skip(true) } else { a.advance(false) }
+        }
+        .Previous => if a.remote {
+            if a.acc.position() > RESTART_MS { a.acc.seek(0) } else { a.acc.skip(false) }
+        } else {
+            a.failures = 0
+            let restart = a.pos_ms > RESTART_MS && a.state is .Playing | .Paused
+            if restart || a.queue.previous() is .None {
+                if a.state is .Playing | .Paused {
+                    a.pos_ms = 0
+                    a.todo.seek = .Some(0)
+                }
+            } else {
+                a.open_current()
+            }
+        }
+        .Shuffle => if a.remote { a.acc.shuffle() } else { a.queue.cycle_shuffle() }
+        .Repeat => if a.remote { a.acc.repeat() } else { a.queue.cycle_repeat() }
+        .Seek(r) => if a.remote {
+            let dur = if a.acc.player.track is .Some(t) { t.duration_ms } else { 0 }
+            a.acc.seek((std.f32.clamp(r, 0.0, 1.0).to_f64() * dur.to_f64()).to_u64())
+        } else if a.state is .Playing | .Paused && a.dur_ms > 0 {
+            let to = (std.f32.clamp(r, 0.0, 1.0).to_f64() * a.dur_ms.to_f64()).to_u64()
+            a.pos_ms = to
+            a.todo.seek = .Some(to)
+        }
+        .Volume(x) => if a.remote {
+            a.acc.volume(std.f32.round(std.f32.clamp(x, 0.0, 1.0) * 100.0).to_u64())
+        } else {
+            a.lib.volume = std.f32.clamp(x, 0.0, 1.0)
+            a.todo.sound = true
+            a.todo.save = true
+        }
+        .Like(id) => {
+            a.lib.toggle_like(id)
+            a.todo.save = true
+            if a.page is .Liked { a.refresh() }
+        }
+        .Enqueue(id) => if a.lib.find(id) is .Some(s) {
+            a.queue.add(item_of(s))
+            a.notice = "«${s.title}» suena después."
+        }
+        .Unqueue(i) => a.queue.drop_manual(i)
+        .Adding(id) => {
+            a.adding = id
+            a.adding_uri = ""
+            a.creating = false
+        }
+        .AddTo(p) => {
+            if a.adding is .Some(id) { a.lib.add_to(p, id) }
+            a.adding = .None
+            a.todo.save = true
+            a.refresh()
+        }
+        .RemoveRow(id) => if a.page is .Playlist(p) {
+            a.lib.remove_from(p, id)
+            a.todo.save = true
+            a.refresh()
+        }
+        .NewPlaylist => {
+            let p = a.lib.add_playlist(a.draft)
+            a.draft = ""
+            if a.adding is .Some(id) { a.lib.add_to(p, id) }
+            a.creating = false
+            a.adding = .None
+            a.todo.save = true
+        }
+        .DropPlaylist(p) => {
+            a.lib.drop_playlist(p)
+            a.page = .Playlists
+            a.todo.save = true
+            a.refresh()
+        }
+        .Show(p) => {
+            a.panel = if a.panel == p { .Closed } else { p }
+            if a.panel is .Devices { a.acc.look_devices() }
+            if a.panel is .Queue { a.acc.want_queue = a.acc.link is .In }
+        }
+        .PickFolder => a.todo.pick = true
+        .Rescan => {
+            a.todo.rescan = true
+            a.todo.reread = true
+        }
+        .DropFolder(i) => {
+            a.lib.folders = [a.lib.folders[k].clone() for k in 0..a.lib.folders.len() if k != i]
+            a.todo.rescan = true
+        }
+        .EqOn => {
+            a.lib.eq_on = !a.lib.eq_on
+            a.todo.sound = true
+            a.todo.save = true
+        }
+        .Band(i, db) => if i < a.lib.gains.len() {
+            a.lib.gains[i] = bloodify.eq.clamp_gain(db)
+            a.lib.eq_on = true
+            a.todo.sound = true
+            a.todo.save = true
+        }
+        .Preset(i) => {
+            let all = bloodify.eq.presets()
+            if i < all.len() {
+                a.lib.gains = [g for g in all[i].gains]
+                a.lib.eq_on = true
+                a.todo.sound = true
+                a.todo.save = true
+            }
+        }
+        .CloseNotice => a.notice = ""
+        .Filter(k) => a.filter = if a.filter == k { .None } else { k }
+        .Creating(on) => {
+            a.creating = on
+            a.adding = .None
+            a.adding_uri = ""
+        }
+        .ClientId(s) => {
+            a.lib.client_id = std.text.lower(s.trim())
+            a.acc.client_id = a.lib.client_id.clone()
+            a.todo.save = true
+        }
+        .Link => {
+            if bloodify.spotify.is_client_id(a.acc.client_id) {
+                a.todo.link = true
+            } else {
+                a.notice = "El Client ID son 32 letras y números. Cópialo entero desde el panel de Spotify."
+            }
+        }
+        .Unlink => {
+            a.acc.leave()
+            a.todo.unlink = true
+            a.remote = false
+            a.past = []
+            a.future = []
+            if a.page is .Online { a.show(Place { page: .Home }) }
+        }
+        .CancelLink => {
+            a.acc.link = a.acc.before_login()
+            a.acc.state = ""
+            a.acc.verifier = ""
+            a.todo.unlink = true
+        }
+        .PlayHere => a.acc.here = .Off
+        .SoloistKey => a.todo.key = true
+        .SoloistFolder => a.todo.folder = true
+        .Launch(s) => a.todo.launch = s
+        .Copy(s) => {
+            a.todo.copy = s
+            a.notice = "Copiado."
+        }
+        .OpenLiked => a.go_online("liked", .None)
+        .OpenCard(c) => {
+            let place = c.uri()
+            a.go_online(place, .Some(c))
+        }
+        .MoreOnline => a.acc.more()
+        .PlayTrack(which, i) => {
+            a.use_spotify()
+            a.acc.play_from(which, i)
+        }
+        .PlayCard(uri) => {
+            a.use_spotify()
+            a.acc.play_card(uri)
+        }
+        .PlayOpen => {
+            a.use_spotify()
+            if a.acc.head is .Some(c) { a.acc.play_card(c.uri()) } else { a.acc.play_from(.Open, 0) }
+        }
+        .LikeTrack(uri) => a.acc.like(uri)
+        .EnqueueTrack(uri, title) => {
+            a.acc.enqueue(uri)
+            a.notice = "«${title}» suena después."
+        }
+        .AddingTrack(uri) => {
+            a.adding_uri = uri
+            a.adding = .None
+            a.creating = false
+        }
+        .AddOnline(playlist) => {
+            a.acc.add_to(playlist, a.adding_uri)
+            a.adding_uri = ""
+            a.notice = "Canción añadida."
+        }
+        .RemoveTrack(i) => a.acc.remove_at(i)
+        .NewOnline => {
+            a.acc.create(a.draft, a.adding_uri)
+            a.draft = ""
+            a.adding_uri = ""
+            a.creating = false
+        }
+        .UseDevice(id) => {
+            a.acc.move_to(id)
+            a.use_spotify()
+            a.panel = .Closed
+        }
+    }
+}
+
+/// Minutos y segundos: "3:07".
+pub fn clock(ms: u64) -> str {
+    let s = ms / 1000
+    let rest = s % 60
+    if rest < 10 { "${s / 60}:0${rest}" } else { "${s / 60}:${rest}" }
+}
+
+pub const COVER: u32 = 300
+pub const SMALL: u32 = 96
+
+/// Las imágenes de una misma dirección se guardan por separado para cada tamaño.
+pub fn pic_key(url: str, side: u32) -> str { if side == SMALL { "${url}#s" } else { url.clone() } }
+
+/// Imágenes que hacen falta ahora, de más a menos importantes: dirección y lado.
+pub fn App.wanted(a: App, limit: u64) -> Vec<(str, u32)> {
+    let out: Vec<(str, u32)> = []
+    if a.acc.player.track is .Some(t) { out.push((t.cover.clone(), COVER)) }
+    out.push((a.acc.photo.clone(), SMALL))
+    if a.page is .Online {
+        if a.acc.head is .Some(c) { out.push((c.cover.clone(), COVER)) }
+        for t in a.acc.tracks { out.push((t.small.clone(), SMALL)) }
+        for c in a.acc.discs { out.push((c.cover.clone(), COVER)) }
+    }
+    if a.page is .Search {
+        for t in a.acc.found.tracks { out.push((t.small.clone(), SMALL)) }
+        for list in [a.acc.found.artists.clone(), a.acc.found.albums.clone(), a.acc.found.playlists.clone()] {
+            for c in list { out.push((c.cover.clone(), COVER)) }
+        }
+    }
+    // Lo que se ve en la página, antes que la lista lateral.
+    if a.page is .Recent { for t in a.acc.recent { out.push((t.small.clone(), SMALL)) } }
+    if a.page is .Home {
+        for list in [a.acc.recent.clone(), a.acc.top.clone()] {
+            for i in 0..std.num.min(list.len(), 12) { out.push((list[i].cover.clone(), COVER)) }
+        }
+        for list in [a.acc.artists.clone(), a.acc.playlists.clone(), a.acc.albums.clone()] {
+            for i in 0..std.num.min(list.len(), 12) { out.push((list[i].cover.clone(), COVER)) }
+        }
+    }
+    for t in a.acc.queue { out.push((t.small.clone(), SMALL)) }
+    for c in a.acc.playlists { out.push((c.small.clone(), SMALL)) }
+    for c in a.acc.albums { out.push((c.small.clone(), SMALL)) }
+    for c in a.acc.artists { out.push((c.small.clone(), SMALL)) }
+    let kept: Vec<(str, u32)> = []
+    for x in out { if kept.len() < limit && !x.0.is_empty() { kept.push(x.clone()) } }
+    kept
+}

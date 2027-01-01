@@ -1,0 +1,448 @@
+/// API oficial de Spotify: direcciones, inicio de sesión con PKCE y lectura de respuestas.
+/// No abre conexiones: prepara peticiones (`Http`) e interpreta textos.
+namespace bloodify.spotify
+
+pub const PORT: u32 = 43821
+pub const REDIRECT: str = "http://127.0.0.1:43821/callback"
+pub const DASHBOARD: str = "https://developer.spotify.com/dashboard"
+/// Dónde se descarga el reproductor oficial y dónde se crea su clave.
+pub const SOLOIST: str = "https://developer.spotify.com/documentation/soloist/reference/downloads-and-updates"
+pub const SOLOIST_KEY: str = "https://developer.spotify.com/dashboard/soloist"
+const SCOPES: str = "user-read-private user-library-read user-library-modify playlist-read-private playlist-read-collaborative playlist-modify-private playlist-modify-public user-read-playback-state user-modify-playback-state user-read-recently-played user-top-read"
+
+@derive(Eq, Show)
+pub struct Http {
+    pub method: str
+    pub url: str
+    pub headers: str = ""
+    pub body: str = ""
+}
+
+@derive(Eq, Show)
+pub struct Track {
+    pub uri: str
+    pub title: str
+    pub artist: str = ""
+    pub artist_id: str = ""
+    /// Solo el primer artista, para buscar la letra.
+    pub lead: str = ""
+    pub album: str = ""
+    pub album_id: str = ""
+    pub duration_ms: u64 = 0
+    /// Direcciones de la carátula, mediana y pequeña.
+    pub cover: str = ""
+    pub small: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Album, Artist, Playlist }
+
+/// Un álbum, artista o playlist tal como aparece en una lista.
+@derive(Eq, Show)
+pub struct Card {
+    pub kind: Kind
+    pub id: str
+    pub name: str
+    /// Artista del álbum o dueño de la playlist.
+    pub by: str = ""
+    pub by_id: str = ""
+    pub year: str = ""
+    pub cover: str = ""
+    pub small: str = ""
+    pub total: u64 = 0
+}
+
+pub fn Card.uri(c: Card) -> str {
+    match c.kind {
+        .Album => "spotify:album:${c.id}"
+        .Artist => "spotify:artist:${c.id}"
+        .Playlist => "spotify:playlist:${c.id}"
+    }
+}
+
+/// Una página de resultados y cuántos hay en total.
+pub struct Batch<T> {
+    pub items: Vec<T> = []
+    pub total: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct Device {
+    pub id: str
+    pub name: str
+    pub kind: str = ""
+    pub active: bool = false
+    pub volume: Option<u64> = .None
+}
+
+pub struct Player {
+    pub track: Option<Track> = .None
+    pub playing: bool = false
+    pub progress_ms: u64 = 0
+    pub shuffle: bool = false
+    /// "off", "context" o "track".
+    pub repeat: str = "off"
+    pub device: Option<Device> = .None
+}
+
+@derive(Eq, Show)
+pub struct Tokens {
+    pub access: str
+    /// Vacío si Spotify no ha dado uno nuevo: sigue valiendo el anterior.
+    pub refresh: str = ""
+    pub seconds: u64 = 3600
+}
+
+// --- Sesión ---
+
+/// Un identificador de aplicación son 32 cifras hexadecimales.
+pub fn is_client_id(s: str) -> bool {
+    if s.len() != 32 { return false }
+    for i in 0..32u64 {
+        let c = s.byte(i)
+        if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}
+
+/// Añade `clave=valor` y el separador que haga falta.
+pub fn param(mut s: str, key: str, value: str) {
+    if !s.is_empty() && !s.ends_with("?") { s.push("&") }
+    std.url.push_query(mut s, key, value, .Percent)
+}
+
+pub fn authorize_url(accounts: str, client_id: str, challenge: str, state: str) -> str {
+    let q = "${accounts}/authorize?"
+    param(mut q, "client_id", client_id)
+    param(mut q, "response_type", "code")
+    param(mut q, "redirect_uri", REDIRECT)
+    param(mut q, "code_challenge_method", "S256")
+    param(mut q, "code_challenge", challenge)
+    param(mut q, "state", state)
+    param(mut q, "scope", SCOPES)
+    q
+}
+
+/// Saca el código de la vuelta del navegador. Nada si no es la respuesta a nuestra petición.
+pub fn code_from(query: str, state: str) -> Option<str> {
+    let back = std.url.query_param(query, "state") catch { _ => { return .None } }
+    if state.is_empty() || back != state { return .None }
+    let code = std.url.query_param(query, "code") catch { _ => { return .None } }
+    if code.is_empty() { .None } else { .Some(code) }
+}
+
+const FORM: str = "Content-Type: application/x-www-form-urlencoded"
+
+pub fn trade_code(accounts: str, client_id: str, code: str, verifier: str) -> Http {
+    let b = ""
+    param(mut b, "grant_type", "authorization_code")
+    param(mut b, "code", code)
+    param(mut b, "redirect_uri", REDIRECT)
+    param(mut b, "client_id", client_id)
+    param(mut b, "code_verifier", verifier)
+    Http { method: "POST", url: "${accounts}/api/token", headers: FORM.clone(), body: b }
+}
+
+pub fn renew(accounts: str, client_id: str, refresh: str) -> Http {
+    let b = ""
+    param(mut b, "grant_type", "refresh_token")
+    param(mut b, "refresh_token", refresh)
+    param(mut b, "client_id", client_id)
+    Http { method: "POST", url: "${accounts}/api/token", headers: FORM.clone(), body: b }
+}
+
+pub fn search_path(query: str) -> str {
+    let q = "/search?"
+    param(mut q, "q", query)
+    param(mut q, "type", "track,artist,album,playlist")
+    param(mut q, "limit", "10")
+    q
+}
+
+/// Canciones de un artista: la API ya no da sus más escuchadas, así que se buscan por su nombre.
+pub fn artist_songs_path(name: str) -> str {
+    let q = "/search?"
+    param(mut q, "q", "artist:\"${name.replace("\"", " ")}\"")
+    param(mut q, "type", "track")
+    param(mut q, "limit", "10")
+    q
+}
+
+fn quoted(s: str) -> str { std.json.encode(s.clone()) }
+
+/// Cuerpo para reproducir un álbum, artista o playlist desde una canción.
+pub fn play_context(context: str, from: str) -> str {
+    if from.is_empty() { return "{\"context_uri\":${quoted(context)}}" }
+    "{\"context_uri\":${quoted(context)},\"offset\":{\"uri\":${quoted(from)}}}"
+}
+
+/// Cuerpo para seguir una canción por donde iba, en un dispositivo recién abierto.
+pub fn resume_at(uri: str, ms: u64) -> str { "{\"uris\":[${quoted(uri)}],\"position_ms\":${ms}}" }
+
+pub fn uri_list(uris: Vec<str>) -> str {
+    let out = "{\"uris\":["
+    for i in 0..uris.len() {
+        if i > 0 { out.push(",") }
+        out.push(quoted(uris[i]))
+    }
+    out.push("]}")
+    out
+}
+
+pub fn removal(uri: str) -> str { "{\"items\":[{\"uri\":${quoted(uri)}}]}" }
+pub fn new_playlist(name: str) -> str { "{\"name\":${quoted(name)},\"public\":false}" }
+pub fn transfer(device: str) -> str { "{\"device_ids\":[${quoted(device)}]}" }
+
+/// Letra sincronizada y sin sincronizar que da lrclib.net.
+pub fn parse_words(body: str) -> (str, str) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(std.bytes.of_str(body))
+    (word(c, "syncedLyrics")?, word(c, "plainLyrics")?)
+}
+
+// --- Lectura de respuestas ---
+
+fn word(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } { (c.opt_str(key)?) ?? "" }
+fn count(c: std.json.Cursor, key: str) -> u64 fails { std.json.Bad } { (c.opt_u64(key)?) ?? 0 }
+
+fn is_object(c: std.json.Cursor) -> bool fails { std.json.Bad } { c.kind()? is .Object }
+
+/// Elige la carátula mediana y la pequeña. Vienen de mayor a menor, a veces sin medidas.
+fn images(c: std.json.Cursor) -> (str, str) fails { std.json.Bad } {
+    let cover = ""
+    let small = ""
+    if c.opt_field("images")? is .Some(list) && list.kind()? is .Array {
+        let at = list
+        while at.next_elem()? is .Some(e) {
+            if !is_object(e)? { continue }
+            let url = word(e, "url")?
+            if !url.starts_with("https://") && !url.starts_with("http://127.0.0.1") { continue }
+            let w = count(e, "width")?
+            if cover.is_empty() || w >= 250 { cover = url.clone() }
+            if small.is_empty() || w >= 60 { small = url }
+        }
+    }
+    (cover, small)
+}
+
+/// Nombres unidos por comas, e identificador y nombre del primero.
+fn artists(c: std.json.Cursor) -> (str, str, str) fails { std.json.Bad } {
+    let names = ""
+    let first = ""
+    let lead = ""
+    if c.opt_field("artists")? is .Some(list) && list.kind()? is .Array {
+        let at = list
+        while at.next_elem()? is .Some(e) {
+            if !is_object(e)? { continue }
+            if names.is_empty() {
+                first = word(e, "id")?
+                lead = word(e, "name")?
+            } else { names.push(", ") }
+            names.push(word(e, "name")?)
+        }
+    }
+    (names, first, lead)
+}
+
+fn track(c: std.json.Cursor) -> Option<Track> fails { std.json.Bad } {
+    if !is_object(c)? { return .None }
+    let uri = word(c, "uri")?
+    let title = word(c, "name")?
+    if uri.is_empty() || title.is_empty() { return .None }
+    let (artist, artist_id, lead) = artists(c)?
+    let t = Track { uri, title, artist, artist_id, lead, duration_ms: count(c, "duration_ms")? }
+    if c.opt_field("album")? is .Some(al) && is_object(al)? {
+        let (cover, small) = images(al)?
+        t.album = word(al, "name")?
+        t.album_id = word(al, "id")?
+        t.cover = cover
+        t.small = small
+    }
+    .Some(t)
+}
+
+fn card(c: std.json.Cursor, kind: Kind) -> Option<Card> fails { std.json.Bad } {
+    if !is_object(c)? { return .None }
+    let id = word(c, "id")?
+    let name = word(c, "name")?
+    if id.is_empty() { return .None }
+    let (cover, small) = images(c)?
+    let x = Card { kind, id, name, cover, small }
+    match kind {
+        .Album => {
+            let (by, _, _) = artists(c)?
+            x.by = by
+            let date = word(c, "release_date")?
+            if date.len() >= 4 { x.year = date[0..4].clone() }
+            x.total = count(c, "total_tracks")?
+        }
+        .Playlist => {
+            if c.opt_field("owner")? is .Some(o) && is_object(o)? {
+                x.by = word(o, "display_name")?
+                x.by_id = word(o, "id")?
+            }
+            // `items` es el nombre actual; `tracks`, el antiguo.
+            for key in ["items", "tracks"] {
+                if x.total == 0 && c.opt_field(key)? is .Some(n) && is_object(n)? { x.total = count(n, "total")? }
+            }
+        }
+        .Artist => {}
+    }
+    .Some(x)
+}
+
+
+/// Lista de canciones. `inside` es el campo donde va cada una ("track", "item") o "" si van sueltas.
+fn track_list(c: std.json.Cursor, inside: str) -> Batch<Track> fails { std.json.Bad } {
+    let out: Vec<Track> = []
+    if c.opt_field("items")? is .Some(list) && list.kind()? is .Array {
+        let at = list
+        while at.next_elem()? is .Some(e) {
+            if !is_object(e)? { continue }
+            let found: Option<Track> = if inside.is_empty() {
+                track(e)?
+            } else if e.opt_field(inside)? is .Some(x) {
+                track(x)?
+            } else if e.opt_field("track")? is .Some(x) && is_object(x)? {
+                track(x)?
+            } else {
+                .None
+            }
+            if found is .Some(t) { out.push(t) }
+        }
+    }
+    Batch { items: out, total: count(c, "total")? }
+}
+
+fn card_list(c: std.json.Cursor, kind: Kind, inside: str) -> Batch<Card> fails { std.json.Bad } {
+    let out: Vec<Card> = []
+    if c.opt_field("items")? is .Some(list) && list.kind()? is .Array {
+        let at = list
+        while at.next_elem()? is .Some(e) {
+            if !is_object(e)? { continue }
+            let found: Option<Card> = if inside.is_empty() {
+                card(e, kind)?
+            } else if e.opt_field(inside)? is .Some(x) {
+                card(x, kind)?
+            } else {
+                .None
+            }
+            if found is .Some(x) { out.push(x) }
+        }
+    }
+    Batch { items: out, total: count(c, "total")? }
+}
+
+pub fn parse_tracks(body: str, inside: str) -> Batch<Track> fails { std.json.Bad } { track_list(std.json.Cursor.new(std.bytes.of_str(body)), inside)? }
+pub fn parse_cards(body: str, kind: Kind, inside: str) -> Batch<Card> fails { std.json.Bad } { card_list(std.json.Cursor.new(std.bytes.of_str(body)), kind, inside)? }
+
+pub fn parse_card(body: str, kind: Kind) -> Card fails { std.json.Bad } {
+    (card(std.json.Cursor.new(std.bytes.of_str(body)), kind)?) ?? Card { kind, id: "", name: "" }
+}
+
+/// Un álbum trae sus canciones sin repetir en cada una el álbum: aquí se completan.
+pub fn parse_album(body: str) -> (Card, Batch<Track>) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(std.bytes.of_str(body))
+    let head = parse_card(body, .Album)?
+    let songs: Batch<Track> = if c.opt_field("tracks")? is .Some(t) && is_object(t)? { track_list(t, "")? } else { Batch<Track> {} }
+    for i in 0..songs.items.len() { songs.items[i] = with_album(songs.items[i], head) }
+    (head, songs)
+}
+
+pub fn with_album(t: Track, c: Card) -> Track {
+    Track { album: c.name.clone(), album_id: c.id.clone(), cover: c.cover.clone(), small: c.small.clone(), ..t.clone() }
+}
+
+pub struct Found {
+    pub tracks: Vec<Track> = []
+    pub albums: Vec<Card> = []
+    pub artists: Vec<Card> = []
+    pub playlists: Vec<Card> = []
+}
+
+pub fn parse_search(body: str) -> Found fails { std.json.Bad } {
+    let c = std.json.Cursor.new(std.bytes.of_str(body))
+    let f = Found {}
+    if c.opt_field("tracks")? is .Some(x) && is_object(x)? { f.tracks = (track_list(x, "")?).items }
+    if c.opt_field("albums")? is .Some(x) && is_object(x)? { f.albums = (card_list(x, .Album, "")?).items }
+    if c.opt_field("artists")? is .Some(x) && is_object(x)? { f.artists = (card_list(x, .Artist, "")?).items }
+    if c.opt_field("playlists")? is .Some(x) && is_object(x)? { f.playlists = (card_list(x, .Playlist, "")?).items }
+    f
+}
+
+fn device(c: std.json.Cursor) -> Device fails { std.json.Bad } {
+    Device {
+        id: word(c, "id")?
+        name: word(c, "name")?
+        kind: word(c, "type")?
+        active: (c.opt_bool("is_active")?) ?? false
+        volume: c.opt_u64("volume_percent")?
+    }
+}
+
+pub fn parse_devices(body: str) -> Vec<Device> fails { std.json.Bad } {
+    let out: Vec<Device> = []
+    if std.json.Cursor.new(std.bytes.of_str(body)).opt_field("devices")? is .Some(list) && list.kind()? is .Array {
+        let at = list
+        while at.next_elem()? is .Some(e) {
+            let d = device(e)?
+            // Sin identificador no se le puede mandar nada.
+            if !d.id.is_empty() { out.push(d) }
+        }
+    }
+    out
+}
+
+pub fn parse_player(body: str) -> Player fails { std.json.Bad } {
+    let c = std.json.Cursor.new(std.bytes.of_str(body))
+    let p = Player {
+        playing: (c.opt_bool("is_playing")?) ?? false
+        progress_ms: count(c, "progress_ms")?
+        shuffle: (c.opt_bool("shuffle_state")?) ?? false
+        repeat: word(c, "repeat_state")?
+    }
+    if c.opt_field("item")? is .Some(x) { p.track = track(x)? }
+    if c.opt_field("device")? is .Some(d) && is_object(d)? { p.device = .Some(device(d)?) }
+    p
+}
+
+pub fn parse_queue(body: str) -> Vec<Track> fails { std.json.Bad } {
+    let out: Vec<Track> = []
+    if std.json.Cursor.new(std.bytes.of_str(body)).opt_field("queue")? is .Some(list) && list.kind()? is .Array {
+        let at = list
+        while at.next_elem()? is .Some(e) { if track(e)? is .Some(t) { out.push(t) } }
+    }
+    out
+}
+
+pub fn parse_flags(body: str) -> Vec<bool> fails { std.json.Bad } {
+    let out: Vec<bool> = []
+    let at = std.json.Cursor.new(std.bytes.of_str(body))
+    while at.next_elem()? is .Some(e) { out.push(e.as_bool()?) }
+    out
+}
+
+pub fn parse_tokens(body: str) -> Tokens fails { std.json.Bad } {
+    let c = std.json.Cursor.new(std.bytes.of_str(body))
+    Tokens { access: word(c, "access_token")?, refresh: word(c, "refresh_token")?, seconds: (c.opt_u64("expires_in")?) ?? 3600 }
+}
+
+/// Identificador, nombre que se muestra y foto de la cuenta.
+pub fn parse_me(body: str) -> (str, str, str) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(std.bytes.of_str(body))
+    let (_, small) = images(c)?
+    (word(c, "id")?, word(c, "display_name")?, small)
+}
+
+/// Motivo de un error: el campo `reason`, `error` o el mensaje.
+pub fn parse_reason(body: str) -> str {
+    read_reason(body) catch { std.json.Bad { .. } => "" }
+}
+
+fn read_reason(body: str) -> str fails { std.json.Bad } {
+    let c = std.json.Cursor.new(std.bytes.of_str(body))
+    let .Some(e) = c.opt_field("error")? else { return "" }
+    if e.kind()? is .Str { return e.as_str()?.clone() }
+    if !is_object(e)? { return "" }
+    let why = word(e, "reason")?
+    if why.is_empty() { word(e, "message")? } else { why }
+}

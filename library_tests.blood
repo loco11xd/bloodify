@@ -1,0 +1,129 @@
+namespace bloodify.library
+
+fn song(name: str, artist: str, album: str, track: u64) -> Song {
+    Song { id: id_of(name), path: "C:/m/${name}.mp3", title: name.clone(), artist: artist.clone(), album: album.clone(), track }
+}
+
+test "la identidad no depende de mayúsculas ni barras" {
+    assert id_of("C:\\Musica\\Uno.mp3") == id_of("c:/musica/uno.MP3")
+    assert id_of("a.mp3") != id_of("b.mp3")
+}
+
+test "sin etiquetas usa el nombre del archivo y la carpeta" {
+    let s = describe("C:/Musica/Verano/Grupo - Tema uno.mp3", bloodify.audio.Tags {})
+    assert s.artist == "Grupo" && s.title == "Tema uno" && s.album == "Verano"
+    let t = describe("C:/Musica/Verano/pista.v2.flac", bloodify.audio.Tags {})
+    assert t.title == "pista.v2" && t.artist == "Artista desconocido"
+}
+
+test "las etiquetas mandan sobre el nombre" {
+    let s = describe("C:/M/Grupo - Tema.mp3", bloodify.audio.Tags { title: "Real", artist: "Otra" })
+    assert s.title == "Real" && s.artist == "Otra" && s.album == "M"
+}
+
+test "recorre subcarpetas y solo toma audio" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("m/disco")?
+        std.sys.write_text("m/uno.mp3", "x")?
+        std.sys.write_text("m/notas.txt", "x")?
+        std.sys.write_text("m/disco/dos.FLAC", "x")?
+        let found = collect("m")
+        assert found.len() == 2
+        assert found.contains("m/uno.mp3") && found.contains("m/disco/dos.FLAC")
+        assert collect("no-existe").len() == 0
+    }
+}
+
+test "ordena por pista numéricamente y quita repetidas" {
+    let l = Library {}
+    l.set_songs([song("diez", "A", "X", 10), song("dos", "A", "X", 2), song("dos", "A", "X", 2)])
+    assert l.songs.len() == 2
+    assert l.songs[0].title == "dos" && l.songs[1].title == "diez"
+}
+
+test "busca por varias palabras en cualquier campo" {
+    let l = Library {}
+    l.set_songs([song("Mar", "Norte", "Olas", 1), song("Sol", "Sur", "Olas", 1)])
+    assert l.search("olas").len() == 2
+    assert l.search("NORTE mar").len() == 1
+    assert l.search("norte sol").len() == 0
+    assert l.search("").len() == 2
+}
+
+test "agrupa álbumes por artista" {
+    let l = Library {}
+    l.set_songs([song("a", "Uno", "Grandes", 1), song("b", "Uno", "Grandes", 2), song("c", "Dos", "Grandes", 1)])
+    let albums = l.albums()
+    assert albums.len() == 2
+    assert albums[0].songs.len() + albums[1].songs.len() == 3
+}
+
+test "favoritos e historial" {
+    let l = Library {}
+    l.toggle_like(7)
+    assert l.is_liked(7)
+    l.toggle_like(7)
+    assert !l.is_liked(7)
+    l.remember(1)
+    l.remember(2)
+    l.remember(1)
+    assert l.recent.len() == 2 && l.recent[0] == 1
+    for i in 0..500u64 { l.remember(i) }
+    assert l.recent.len() == 200
+}
+
+test "las playlists no repiten nombre ni canción" {
+    let l = Library {}
+    let a = l.add_playlist("Viaje")
+    let b = l.add_playlist("Viaje")
+    assert l.playlists[b].name == "Viaje 2"
+    l.add_to(a, 5)
+    l.add_to(a, 5)
+    l.add_to(99, 5)
+    assert l.playlists[a].songs.len() == 1
+    l.remove_from(a, 5)
+    assert l.playlists[a].songs.len() == 0
+    l.drop_playlist(a)
+    assert l.playlists.len() == 1 && l.playlists[0].name == "Viaje 2"
+}
+
+test "guardar y cargar conserva todo" {
+    provide { std.sys.MemFs } {
+        let l = Library { volume: 0.25, eq_on: true }
+        l.set_songs([song("ñandú \"x\"", "Á", "Ü", 1)])
+        l.toggle_like(l.songs[0].id)
+        let _ = l.add_playlist("Mía")
+        l.save("lib.json")?
+        let back = load("lib.json")
+        assert back.songs == l.songs && back.liked == l.liked && back.playlists == l.playlists
+        assert back.volume == 0.25 && back.eq_on && back.gains.len() == 6
+    }
+}
+
+test "un archivo dañado se aparta en lugar de borrarse" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("lib.json", "{ roto")?
+        assert load("lib.json").songs.len() == 0
+        assert std.sys.Fs.read_text("lib.json.danado")? == "{ roto"
+    }
+}
+
+test "letras con varias marcas, cabeceras y líneas rotas" {
+    let l = parse_lyrics("[ti:Prueba]\n[00:10.50]segunda\n[00:01.00][00:20.00] repetida\nsin marca\n[xx:1]mala\n")
+    assert l.len() == 3
+    assert l[0] == Line { at_ms: 1000, text: "repetida" }
+    assert l[1] == Line { at_ms: 10500, text: "segunda" }
+    assert line_at(l, 500) is .None
+    assert line_at(l, 10500) is .Some(1)
+    assert line_at(l, 999999) is .Some(2)
+}
+
+test "un archivo vacío también se aparta y uno que no existe no crea nada" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("lib.json", "")?
+        assert load("lib.json").songs.len() == 0
+        assert std.sys.Fs.exists("lib.json.danado")?
+        assert load("otra.json").songs.len() == 0
+        assert !std.sys.Fs.exists("otra.json.danado")?
+    }
+}
